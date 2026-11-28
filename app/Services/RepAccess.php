@@ -10,6 +10,11 @@ class RepAccess
 {
     public static function shops(Builder $query, User $user): Builder
     {
+        if ($user->isBranchAdmin()) {
+            $branchId = (int) $user->branch_id;
+            return $query->whereHas('route', fn (Builder $routes) => $routes->where('branch_id', $branchId));
+        }
+
         if ($user->role !== 'DSR_REP') {
             return $query;
         }

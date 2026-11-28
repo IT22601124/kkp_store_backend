@@ -40,4 +40,20 @@ class Branch extends Model
     {
         return $this->hasMany(Stock::class, 'branch_id');
     }
+
+    /**
+     * Get the agency bank accounts assigned to the branch.
+     */
+    public function bankAccounts()
+    {
+        return $this->hasMany(BankAccount::class, 'branch_id');
+    }
+
+    /**
+     * Get the branch admin users assigned to the branch.
+     */
+    public function branchAdmins()
+    {
+        return $this->hasMany(User::class, 'branch_id')->where('role', 'BRANCH_ADMIN');
+    }
 }

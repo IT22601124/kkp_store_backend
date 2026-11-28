@@ -7,6 +7,7 @@ use App\Models\NotificationBroadcast;
 use App\Models\NotificationDelivery;
 use App\Models\RepNotification;
 use App\Models\User;
+use App\Services\BranchScope;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -17,13 +18,16 @@ class NotificationBroadcastController extends Controller
 {
     private function authorizeAgent(Request $request): void
     {
-        abort_unless($request->user()->role === 'AGENT' && $request->user()->status === 'ACTIVE', 403,
-            'Only active agents can send or view rep broadcasts.');
+        abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN'], true) && $request->user()->status === 'ACTIVE', 403,
+            'Only active agents or branch admins can send or view rep broadcasts.');
     }
 
-    private function audience(): array
+    private function audience(Request $request): array
     {
-        $reps = User::where('role', 'DSR_REP')->where('status', 'ACTIVE')->get(['id', 'fcm_token']);
+        $scopedBranchId = BranchScope::branchId($request->user());
+        $reps = User::where('role', 'DSR_REP')->where('status', 'ACTIVE')
+            ->when($scopedBranchId !== null, fn ($q) => $q->whereHas('dsrProfile', fn ($pq) => $pq->where('branch_id', $scopedBranchId)))
+            ->get(['id', 'fcm_token']);
         $tokens = $reps->pluck('fcm_token');
         $registered = $tokens->filter(fn ($token) => is_string($token) && trim($token) !== '');
 
@@ -38,7 +42,7 @@ class NotificationBroadcastController extends Controller
     public function index(Request $request): JsonResponse
     {
         $this->authorizeAgent($request);
-        $audience = $this->audience();
+        $audience = $this->audience($request);
 
         return response()->json(['success' => true, 'data' => [
             'audience' => [
@@ -58,7 +62,7 @@ class NotificationBroadcastController extends Controller
             'title' => ['required', 'string', 'max:100'],
             'body' => ['required', 'string', 'max:1000'],
         ]);
-        $audience = $this->audience();
+        $audience = $this->audience($request);
         if ($audience['total_reps'] === 0) {
             return response()->json(['success' => false,
                 'message' => 'There are no active reps to receive this announcement.'], 422);

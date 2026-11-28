@@ -12,6 +12,7 @@ use App\Models\StockRequest;
 use App\Models\StockTransfer;
 use App\Models\StockTransferItem;
 use App\Models\User;
+use App\Services\BranchScope;
 use App\Traits\FirebaseNotification;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -29,12 +30,17 @@ class RepStockController extends Controller
     public function index(Request $request)
     {
         try {
-            $query = RepStock::with(['rep', 'items.item']);
+            $query = RepStock::with(['rep.dsrProfile.branch', 'items.item']);
 
             if ($request->user()->role === 'DSR_REP') {
                 $query->where('rep_id', $request->user()->id);
-            } elseif ($request->has('rep_id')) {
-                $query->where('rep_id', $request->query('rep_id'));
+            } else {
+                if (($scopedBranchId = BranchScope::branchId($request->user())) !== null) {
+                    $query->whereHas('rep.dsrProfile', fn ($q) => $q->where('branch_id', $scopedBranchId));
+                }
+                if ($request->has('rep_id')) {
+                    $query->where('rep_id', $request->query('rep_id'));
+                }
             }
 
             if ($request->has('status')) {
@@ -63,6 +69,7 @@ class RepStockController extends Controller
     public function getByRep(Request $request, $repId)
     {
         abort_if($request->user()->role === 'DSR_REP' && (int) $repId !== $request->user()->id, 404);
+        BranchScope::ensureRep($request->user(), (int) $repId);
         try {
             $repStocks = RepStock::where('rep_id', $repId)
                 ->with(['rep', 'items.item'])
@@ -135,12 +142,13 @@ class RepStockController extends Controller
     public function show(Request $request, $id)
     {
         try {
-            $repStock = RepStock::with(['rep', 'items.item'])
+            $repStock = RepStock::with(['rep.dsrProfile', 'items.item'])
                 ->when($request->user()->role === 'DSR_REP', fn ($q) => $q->where('rep_id', $request->user()->id))->find($id);
 
             if (!$repStock) {
                 return $this->errorResponse('Rep stock record not found', 404);
             }
+            BranchScope::ensureBranch($request->user(), $repStock->rep?->dsrProfile?->branch_id);
 
             return $this->successResponse(
                 $repStock,
@@ -162,7 +170,7 @@ class RepStockController extends Controller
     public function issueStockForRep(Request $request)
     {
      Log::info('fffffffffffff',$request->all());   
-        abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN']), 403);
+        abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN']), 403);
         try {
             $validator = Validator::make($request->all(), [
                 'request_id' => 'nullable|integer',
@@ -184,6 +192,8 @@ class RepStockController extends Controller
             $stockRequest = $requestId ? StockRequest::findOrFail($requestId) : null;
             $rep_id = (int) ($stockRequest?->rep_id ?? $request->input('to_referrer_id') ?? $request->input('rep_id'));
             $branch_id = (int) ($stockRequest?->branch_id ?? $request->input('from_branch_id'));
+            BranchScope::ensureBranch($request->user(), $branch_id);
+            BranchScope::ensureRep($request->user(), $rep_id);
             [$repStock] = app(\App\Services\StockIssuance::class)->issue($branch_id, $rep_id,
                 $request->input('items'), $request->user(), $requestId ? (int) $requestId : null, $request->input('request_key'));
 

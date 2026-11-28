@@ -4,6 +4,7 @@ use App\Http\Controllers\AuthController;
 use App\Http\Controllers\NotificationBroadcastController;
 use App\Http\Controllers\v1\MobileNotificationController;
 use App\Http\Controllers\BankAccountController;
+use App\Http\Controllers\BranchAdminController;
 use App\Http\Controllers\BranchController;
 use App\Http\Controllers\CategoryController;
 use App\Http\Controllers\HealthController;
@@ -140,6 +141,8 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveApiUser::class])->
     Route::delete('/v1/bank-accounts/{id}', [BankAccountController::class, 'destroy']);
 
     Route::apiResource('branches', BranchController::class);
+    Route::apiResource('branch-admins', BranchAdminController::class)->except(['show']);
+    Route::apiResource('v1/branch-admins', BranchAdminController::class)->except(['show'])->names('v1.branch-admins');
     Route::apiResource('reps', RepController::class);
     Route::apiResource('categories', CategoryController::class);
     Route::apiResource('items', ItemController::class);

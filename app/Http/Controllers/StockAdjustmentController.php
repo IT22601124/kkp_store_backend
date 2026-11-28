@@ -7,6 +7,7 @@ use App\Models\Item;
 use App\Models\RepStock;
 use App\Models\StockAdjustment;
 use App\Models\User;
+use App\Services\BranchScope;
 use App\Services\WarehouseLedger;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -14,9 +15,13 @@ use Illuminate\Validation\ValidationException;
 
 class StockAdjustmentController extends Controller
 {
-    public function index()
+    public function index(Request $request)
     {
-        return response()->json(['success' => true, 'data' => StockAdjustment::with(['branch', 'referrer', 'item'])->latest('id')->get()]);
+        $scopedBranchId = BranchScope::branchId($request->user());
+        $rows = StockAdjustment::with(['branch', 'referrer', 'item'])
+            ->when($scopedBranchId !== null, fn ($q) => $q->where('branch_id', $scopedBranchId))
+            ->latest('id')->get();
+        return response()->json(['success' => true, 'data' => $rows]);
     }
 
     public function store(Request $request)
@@ -29,6 +34,7 @@ class StockAdjustmentController extends Controller
             'quantity_delta' => 'required|integer|not_in:0', 'reason' => 'required|string|max:2000',
             'batch_number' => 'nullable|string|max:100',
         ]);
+        BranchScope::ensureBranch($request->user(), $data['branch_id']);
         $delta = (int) $data['quantity_delta'];
         if (($data['adjustment_type'] === 'ADD_STOCK') !== ($delta > 0)) {
             throw ValidationException::withMessages(['quantity_delta' => 'Use a positive amount for added stock and a negative amount for deductions/returns.']);

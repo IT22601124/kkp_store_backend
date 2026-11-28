@@ -6,6 +6,7 @@ use App\Http\Traits\ApiResponse;
 use App\Models\BankAccount;
 use App\Models\Sale;
 use App\Models\SalePayment;
+use App\Services\BranchScope;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
@@ -172,7 +173,9 @@ class BankTransferController extends Controller
                 'sale' => function ($q) {
                     $q->with(['shop', 'rep:id,name,phone', 'branch:id,name,code']);
                 },
-            ])->where(function ($q) {
+            ])->when(($scopedBranchId = BranchScope::branchId($request->user())) !== null, function ($q) use ($scopedBranchId) {
+                $q->whereHas('sale', fn ($sq) => $sq->where('branch_id', $scopedBranchId));
+            })->where(function ($q) {
                 $q->whereNotNull('bank_account_id')
                   ->orWhereIn('payment_type', ['ONLINE', 'BANK_TRANSFER', 'TRANSFER'])
                   ->orWhereNotNull('slip_image');
@@ -278,7 +281,7 @@ class BankTransferController extends Controller
     /**
      * Show single bank transfer record with detailed verification and sale context.
      */
-    public function show($id)
+    public function show(Request $request, $id)
     {
         try {
             $payment = SalePayment::with([
@@ -297,8 +300,11 @@ class BankTransferController extends Controller
             if (!$payment) {
                 return $this->errorResponse('Bank transfer payment not found', 404);
             }
+            BranchScope::ensureBranch($request->user(), $payment->sale?->branch_id ?? $payment->bankAccount?->branch_id);
 
             return $this->successResponse($payment, 'Bank transfer payment retrieved successfully', 200);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {
+            throw $he;
         } catch (Throwable $th) {
             return $this->errorResponse('Failed to retrieve bank transfer: ' . $th->getMessage(), 500);
         }
@@ -306,11 +312,12 @@ class BankTransferController extends Controller
 
     public function verify(Request $request, $id)
     {
-        abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN']), 403);
+        abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN']), 403);
         $data = $request->validate(['status' => 'required|in:VERIFIED,REJECTED',
             'rejection_reason' => 'nullable|string|max:500', 'notes' => 'nullable|string|max:2000']);
         $payment = DB::transaction(function () use ($request, $id, $data) {
-            $payment = SalePayment::with('sale')->findOrFail($id);
+            $payment = SalePayment::with(['sale', 'bankAccount'])->findOrFail($id);
+            BranchScope::ensureBranch($request->user(), $payment->sale?->branch_id ?? $payment->bankAccount?->branch_id);
             if ($payment->sale?->rep_id) \App\Models\User::whereKey($payment->sale->rep_id)->lockForUpdate()->first();
             if ($payment->sale?->shop_id) \App\Models\Shop::whereKey($payment->sale->shop_id)->lockForUpdate()->first();
             $sale = Sale::whereKey($payment->sale_id)->lockForUpdate()->firstOrFail();

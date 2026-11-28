@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\StockMovement;
+use App\Services\BranchScope;
 use Illuminate\Http\Request;
 
 class StockMovementController extends Controller
@@ -11,7 +12,9 @@ class StockMovementController extends Controller
     {
         $query = StockMovement::with(['branch', 'referrer', 'item', 'stock']);
 
-        if ($request->has('branch_id')) {
+        if (($scopedBranchId = BranchScope::branchId($request->user())) !== null) {
+            $query->where('branch_id', $scopedBranchId);
+        } elseif ($request->has('branch_id')) {
             $query->where('branch_id', $request->query('branch_id'));
         }
         if ($request->has('referrer_id')) {

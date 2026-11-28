@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Http\Traits\ApiResponse;
 use App\Models\DsrProfile;
 use App\Models\User;
+use App\Services\BranchScope;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
@@ -19,10 +20,12 @@ class RepController extends Controller
     /**
      * Display a listing of sales reps (DSRs).
      */
-    public function index()
+    public function index(Request $request)
     {
         try {
+            $scopedBranchId = BranchScope::branchId($request->user());
             $reps = User::where('role', 'DSR_REP')
+                ->when($scopedBranchId !== null, fn ($q) => $q->whereHas('dsrProfile', fn ($pq) => $pq->where('branch_id', $scopedBranchId)))
                 ->with(['dsrProfile.branch'])
                 ->latest()
                 ->get();
@@ -47,10 +50,22 @@ class RepController extends Controller
     public function store(Request $request)
     {
         try {
+            if (!$request->has('secondary_phone') && $request->has('secondaryPhone')) {
+                $request->merge(['secondary_phone' => $request->input('secondaryPhone')]);
+            }
+            if (($scopedBranchId = BranchScope::branchId($request->user())) !== null) {
+                $requestedBranch = $request->input('branch_id', $request->input('branchId'));
+                if ($requestedBranch !== null && (int) $requestedBranch !== $scopedBranchId) {
+                    abort(403, 'You can only register representatives for your assigned branch.');
+                }
+                $request->merge(['branch_id' => $scopedBranchId]);
+            }
+
             $validated = $request->validate([
                 'name' => 'required|string|max:255',
                 'email' => 'required|email|max:255|unique:users,email',
                 'phone' => 'required|string|max:50|unique:users,phone',
+                'secondary_phone' => 'nullable|string|max:50',
                 'password' => 'nullable|string|min:6',
                 'rep_code' => 'required|string|max:50|unique:dsr_profiles,rep_code',
                 'branch_id' => 'required|exists:branches,id',
@@ -62,11 +77,21 @@ class RepController extends Controller
                 'status' => 'nullable|string|max:50',
             ]);
 
-            $rep = DB::transaction(function () use ($request, $validated) {
+            $secondaryPhone = isset($validated['secondary_phone']) && trim((string) $validated['secondary_phone']) !== ''
+                ? trim((string) $validated['secondary_phone'])
+                : null;
+            if ($secondaryPhone !== null && $secondaryPhone === trim((string) $validated['phone'])) {
+                throw ValidationException::withMessages([
+                    'secondary_phone' => 'Secondary phone number must be different from the primary phone number.',
+                ]);
+            }
+
+            $rep = DB::transaction(function () use ($request, $validated, $secondaryPhone) {
                 $user = User::create([
                     'name' => $validated['name'],
                     'email' => $validated['email'],
                     'phone' => $validated['phone'],
+                    'secondary_phone' => $secondaryPhone,
                     'password' => Hash::make($request->input('password', 'rep12345')),
                     'role' => 'DSR_REP',
                     'status' => $request->input('status', 'ACTIVE'),
@@ -91,6 +116,8 @@ class RepController extends Controller
                 'Rep created successfully',
                 201
             );
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {
+            throw $he;
         } catch (ValidationException $ve) {
             return $this->errorResponse(
                 'Validation failed',
@@ -109,7 +136,7 @@ class RepController extends Controller
     /**
      * Display the specified sales rep.
      */
-    public function show($id)
+    public function show(Request $request, $id)
     {
         try {
             $rep = User::where('role', 'DSR_REP')
@@ -122,12 +149,15 @@ class RepController extends Controller
                     404
                 );
             }
+            BranchScope::ensureBranch($request->user(), $rep->dsrProfile?->branch_id);
 
             return $this->successResponse(
                 $rep,
                 'Rep details retrieved successfully',
                 200
             );
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {
+            throw $he;
         } catch (Throwable $th) {
             return $this->errorResponse(
                 'Failed to retrieve rep',
@@ -153,8 +183,23 @@ class RepController extends Controller
                     404
                 );
             }
+            BranchScope::ensureBranch($request->user(), $rep->dsrProfile?->branch_id);
+            if (($scopedBranchId = BranchScope::branchId($request->user())) !== null && $request->has('branch_id') && (int) $request->input('branch_id') !== $scopedBranchId) {
+                abort(403, 'You cannot move a representative to another branch.');
+            }
 
             $dsrProfileId = $rep->dsrProfile ? $rep->dsrProfile->id : null;
+
+            if (!$request->has('secondary_phone') && $request->has('secondaryPhone')) {
+                $request->merge(['secondary_phone' => $request->input('secondaryPhone')]);
+            }
+            if (($scopedBranchId = BranchScope::branchId($request->user())) !== null) {
+                $requestedBranch = $request->input('branch_id', $request->input('branchId'));
+                if ($requestedBranch !== null && (int) $requestedBranch !== $scopedBranchId) {
+                    abort(403, 'You can only register representatives for your assigned branch.');
+                }
+                $request->merge(['branch_id' => $scopedBranchId]);
+            }
 
             $validated = $request->validate([
                 'name' => 'sometimes|required|string|max:255',
@@ -172,6 +217,7 @@ class RepController extends Controller
                     'max:50',
                     Rule::unique('users', 'phone')->ignore($rep->id),
                 ],
+                'secondary_phone' => 'nullable|string|max:50',
                 'password' => 'nullable|string|min:6',
                 'rep_code' => [
                     'sometimes',
@@ -189,8 +235,19 @@ class RepController extends Controller
                 'status' => 'nullable|string|max:50',
             ]);
 
+            if (array_key_exists('secondary_phone', $validated)) {
+                $secondaryPhone = trim((string) ($validated['secondary_phone'] ?? ''));
+                $validated['secondary_phone'] = $secondaryPhone !== '' ? $secondaryPhone : null;
+                $primaryPhone = trim((string) ($validated['phone'] ?? $rep->phone));
+                if ($validated['secondary_phone'] !== null && $validated['secondary_phone'] === $primaryPhone) {
+                    throw ValidationException::withMessages([
+                        'secondary_phone' => 'Secondary phone number must be different from the primary phone number.',
+                    ]);
+                }
+            }
+
             $updatedRep = DB::transaction(function () use ($request, $rep, $validated) {
-                $userFields = array_intersect_key($validated, array_flip(['name', 'email', 'phone', 'status']));
+                $userFields = array_intersect_key($validated, array_flip(['name', 'email', 'phone', 'secondary_phone', 'status']));
 
                 if ($request->filled('password')) {
                     $userFields['password'] = Hash::make($request->password);
@@ -225,6 +282,8 @@ class RepController extends Controller
                 'Rep updated successfully',
                 200
             );
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {
+            throw $he;
         } catch (ValidationException $ve) {
             return $this->errorResponse(
                 'Validation failed',
@@ -243,10 +302,10 @@ class RepController extends Controller
     /**
      * Remove the specified sales rep.
      */
-    public function destroy($id)
+    public function destroy(Request $request, $id)
     {
         try {
-            $rep = User::where('role', 'DSR_REP')->find($id);
+            $rep = User::where('role', 'DSR_REP')->with('dsrProfile')->find($id);
 
             if (!$rep) {
                 return $this->errorResponse(
@@ -254,6 +313,7 @@ class RepController extends Controller
                     404
                 );
             }
+            BranchScope::ensureBranch($request->user(), $rep->dsrProfile?->branch_id);
 
             $rep->delete();
 
@@ -262,6 +322,8 @@ class RepController extends Controller
                 'Rep deleted successfully',
                 200
             );
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {
+            throw $he;
         } catch (Throwable $th) {
             return $this->errorResponse(
                 'Failed to delete rep',

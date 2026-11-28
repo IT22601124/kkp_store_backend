@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\BankAccount;
 use App\Models\DsrBankDeposit;
 use App\Models\DsrTrip;
+use App\Services\BranchScope;
 use Illuminate\Http\Request;
 
 class DsrTripController extends Controller
@@ -36,9 +37,15 @@ class DsrTripController extends Controller
         ];
     }
 
-    public function index()
+    public function index(Request $request)
     {
-        $trips = DsrTrip::with('bankDeposits.bankAccount')->orderBy('id', 'desc')->get();
+        $scopedBranchId = BranchScope::branchId($request->user());
+        $trips = DsrTrip::with('bankDeposits.bankAccount')
+            ->when($scopedBranchId !== null, fn ($q) => $q->where(function ($sub) use ($scopedBranchId) {
+                $sub->whereHas('referrer.dsrProfile', fn ($pq) => $pq->where('branch_id', $scopedBranchId))
+                    ->orWhereHas('route', fn ($rq) => $rq->where('branch_id', $scopedBranchId));
+            }))
+            ->orderBy('id', 'desc')->get();
         return response()->json([
             'success' => true,
             'data' => $trips->map(fn($t) => $this->formatTrip($t))
@@ -100,21 +107,23 @@ class DsrTripController extends Controller
         ], 201);
     }
 
-    public function show($id)
+    public function show(Request $request, $id)
     {
-        $trip = DsrTrip::with('bankDeposits.bankAccount')->find($id);
+        $trip = DsrTrip::with(['bankDeposits.bankAccount', 'referrer.dsrProfile', 'route'])->find($id);
         if (!$trip) {
             return response()->json(['success' => false, 'message' => 'Trip sheet not found'], 404);
         }
+        BranchScope::ensureBranch($request->user(), $trip->referrer?->dsrProfile?->branch_id ?? $trip->route?->branch_id);
         return response()->json(['success' => true, 'data' => $this->formatTrip($trip)]);
     }
 
     public function update(Request $request, $id)
     {
-        $trip = DsrTrip::with('bankDeposits.bankAccount')->find($id);
+        $trip = DsrTrip::with(['bankDeposits.bankAccount', 'referrer.dsrProfile', 'route'])->find($id);
         if (!$trip) {
             return response()->json(['success' => false, 'message' => 'Trip sheet not found'], 404);
         }
+        BranchScope::ensureBranch($request->user(), $trip->referrer?->dsrProfile?->branch_id ?? $trip->route?->branch_id);
 
         $trip->update($request->all());
 
@@ -147,10 +156,13 @@ class DsrTripController extends Controller
         ]);
     }
 
-    public function destroy($id)
+    public function destroy(Request $request, $id)
     {
-        $trip = DsrTrip::find($id);
-        if ($trip) $trip->delete();
+        $trip = DsrTrip::with(['referrer.dsrProfile', 'route'])->find($id);
+        if ($trip) {
+            BranchScope::ensureBranch($request->user(), $trip->referrer?->dsrProfile?->branch_id ?? $trip->route?->branch_id);
+            $trip->delete();
+        }
         return response()->json(['success' => true, 'message' => 'Trip sheet deleted']);
     }
 }

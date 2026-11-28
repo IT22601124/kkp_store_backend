@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\Stock;
+use App\Services\BranchScope;
 use Illuminate\Http\Request;
 use Throwable;
 class StockController extends Controller
@@ -11,7 +12,9 @@ class StockController extends Controller
     {
         $query = Stock::with(['branch', 'referrer', 'item.category']);
 
-        if ($request->has('branch_id')) {
+        if (($scopedBranchId = BranchScope::branchId($request->user())) !== null) {
+            $query->where('branch_id', $scopedBranchId);
+        } elseif ($request->has('branch_id')) {
             $query->where('branch_id', $request->query('branch_id'));
         }
 
@@ -34,7 +37,7 @@ class StockController extends Controller
         ]);
     }
 
-    public function show($id)
+    public function show(Request $request, $id)
     {
         $stock = Stock::with(['branch', 'referrer', 'item.category', 'movements'])->find($id);
 
@@ -44,6 +47,7 @@ class StockController extends Controller
                 'message' => 'Stock record not found'
             ], 404);
         }
+        BranchScope::ensureBranch($request->user(), $stock->branch_id);
 
         return response()->json([
             'success' => true,

@@ -16,6 +16,9 @@ class ActiveApiUser
         if (strtoupper($user->status) !== 'ACTIVE') {
             return response()->json(['success' => false, 'code' => 'ACCOUNT_INACTIVE', 'message' => 'Your account is inactive.'], 403);
         }
+        if ($user->role === 'BRANCH_ADMIN' && !$user->branch_id) {
+            return response()->json(['success' => false, 'code' => 'BRANCH_UNASSIGNED', 'message' => 'Your branch admin account is not assigned to a branch.'], 403);
+        }
         if ($user->role === 'DSR_REP') {
             abort_if($user->dsrProfile && $user->dsrProfile->dsr_status === 'INACTIVE', 403, 'Your rep profile is inactive.');
             // A mobile token must not gain agent privileges through the general API aliases.

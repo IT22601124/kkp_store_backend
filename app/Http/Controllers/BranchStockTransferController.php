@@ -6,15 +6,22 @@ use App\Models\Branch;
 use App\Models\BranchStockTransfer;
 use App\Models\Stock;
 use App\Models\StockMovement;
+use App\Services\BranchScope;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 class BranchStockTransferController extends Controller
 {
-    public function index()
+    public function index(Request $request)
     {
-        return response()->json(['success' => true, 'data' => BranchStockTransfer::with(['fromBranch', 'toBranch', 'creator:id,name'])->latest('id')->get()]);
+        $scopedBranchId = BranchScope::branchId($request->user());
+        $transfers = BranchStockTransfer::with(['fromBranch', 'toBranch', 'creator:id,name'])
+            ->when($scopedBranchId !== null, fn ($q) => $q->where(function ($sub) use ($scopedBranchId) {
+                $sub->where('from_branch_id', $scopedBranchId)->orWhere('to_branch_id', $scopedBranchId);
+            }))
+            ->latest('id')->get();
+        return response()->json(['success' => true, 'data' => $transfers]);
     }
 
     public function store(Request $request)
@@ -28,6 +35,7 @@ class BranchStockTransferController extends Controller
             'items.*.stock_id' => 'required|integer|distinct|exists:stocks,id',
             'items.*.quantity' => 'required|integer|min:1',
         ]);
+        BranchScope::ensureBranch($request->user(), $data['from_branch_id'], 'You can only transfer stock out of your assigned branch.');
         $transfer = DB::transaction(function () use ($data, $request) {
             // Every warehouse operation locks branches before stock; use the same order in both directions.
             Branch::whereIn('id', [$data['from_branch_id'], $data['to_branch_id']])->orderBy('id')->lockForUpdate()->get();

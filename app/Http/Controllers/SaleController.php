@@ -14,6 +14,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 use Throwable;
+use App\Services\BranchScope;
 use App\Services\RepAccess;
 use App\Services\RepInventory;
 use App\Models\User;
@@ -121,7 +122,9 @@ class SaleController extends Controller
                 $query->where('shop_id', $request->query('shop_id'));
             }
 
-            if ($request->has('branch_id')) {
+            if (($scopedBranchId = BranchScope::branchId($request->user())) !== null) {
+                $query->where('branch_id', $scopedBranchId);
+            } elseif ($request->has('branch_id')) {
                 $query->where('branch_id', $request->query('branch_id'));
             }
 
@@ -256,6 +259,15 @@ class SaleController extends Controller
                 }
             }
             $repId = $request->input('rep_id') ?? ($user ? $user->id : null);
+            if ($user && $user->isBranchAdmin()) {
+                if ($request->filled('branch_id')) {
+                    BranchScope::ensureBranch($user, $request->input('branch_id'));
+                }
+                if ($repId) {
+                    BranchScope::ensureRep($user, (int) $repId);
+                }
+                $request->merge(['branch_id' => $user->branch_id]);
+            }
             $userId = $request->input('user_id') ?? ($user ? $user->id : null);
             $globalSlipPath = $this->resolveSlipPath($request);
 
@@ -441,7 +453,7 @@ class SaleController extends Controller
     /** Store all manually entered route POS invoices atomically. */
     public function storeManualRoute(Request $request)
     {
-        abort_unless($request->user()?->role === 'AGENT', 403);
+        abort_unless(in_array($request->user()?->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN'], true), 403);
         $request->validate([
             'sales' => 'required|array|min:1',
             'sales.*' => 'required|array',
@@ -485,6 +497,7 @@ class SaleController extends Controller
             if (!$sale) {
                 return $this->errorResponse('Sale not found', 404);
             }
+            BranchScope::ensureBranch($request->user(), $sale->branch_id);
 
             return $this->successResponse($sale, 'Sale details retrieved successfully', 200);
         } catch (\Illuminate\Validation\ValidationException | \Illuminate\Database\Eloquent\ModelNotFoundException | \Symfony\Component\HttpKernel\Exception\HttpException $th) {
@@ -499,13 +512,14 @@ class SaleController extends Controller
      */
     public function update(Request $request, $id)
     {
-        abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN']), 403);
+        abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN']), 403);
         try {
             $sale = Sale::find($id);
 
             if (!$sale) {
                 return $this->errorResponse('Sale not found', 404);
             }
+            BranchScope::ensureBranch($request->user(), $sale->branch_id);
 
             $validator = Validator::make($request->all(), [
                 'status' => 'nullable|string|in:PENDING,COMPLETED,CANCELLED',
@@ -591,13 +605,14 @@ class SaleController extends Controller
      */
     public function destroy(Request $request, $id)
     {
-        abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN']), 403);
+        abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN']), 403);
         try {
             $sale = Sale::find($id);
 
             if (!$sale) {
                 return $this->errorResponse('Sale not found', 404);
             }
+            BranchScope::ensureBranch($request->user(), $sale->branch_id);
 
             if ($sale->status === 'COMPLETED') {
                 throw ValidationException::withMessages(['sale' => 'Cancel a completed sale before deleting it.']);

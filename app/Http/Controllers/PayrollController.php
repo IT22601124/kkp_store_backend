@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\SalaryPayroll;
 use App\Models\User;
+use App\Services\BranchScope;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -13,6 +14,7 @@ class PayrollController extends Controller
     public function settings(Request $request)
     {
         if ($request->isMethod('PUT')) {
+            BranchScope::requireGlobalAdmin($request->user());
             $data = $request->validate(['itemRules' => 'required|array', 'itemRules.*.itemId' => 'required|integer|distinct|exists:items,id',
                 'itemRules.*.type' => 'required|in:PERCENTAGE,FIXED_PER_UNIT', 'itemRules.*.rateValue' => 'required|numeric|min:0',
                 'targetBonusAmount' => 'required|numeric|min:0']);
@@ -27,9 +29,12 @@ class PayrollController extends Controller
         return response()->json(['success' => true, 'data' => $stored ? json_decode($stored, true) : ['itemRules' => [], 'targetBonusAmount' => 0]]);
     }
 
-    public function index()
+    public function index(Request $request)
     {
-        return response()->json(['success' => true, 'data' => SalaryPayroll::latest('id')->get()]);
+        $scopedBranchId = BranchScope::branchId($request->user());
+        $payrolls = SalaryPayroll::when($scopedBranchId !== null, fn ($q) => $q->whereHas('referrer.dsrProfile', fn ($pq) => $pq->where('branch_id', $scopedBranchId)))
+            ->latest('id')->get();
+        return response()->json(['success' => true, 'data' => $payrolls]);
     }
 
     private function input(Request $request, ?SalaryPayroll $existing = null): array
@@ -58,6 +63,7 @@ class PayrollController extends Controller
         if (User::findOrFail($values['referrer_id'])->role !== 'DSR_REP') {
             throw ValidationException::withMessages(['referrer_id' => 'Select a sales representative.']);
         }
+        BranchScope::ensureRep($request->user(), (int) $values['referrer_id']);
 
         return array_intersect_key($values, array_flip((new SalaryPayroll)->getFillable()));
     }
@@ -77,15 +83,18 @@ class PayrollController extends Controller
         return response()->json(['success' => true, 'data' => $payroll], 201);
     }
 
-    public function show(int $id)
+    public function show(Request $request, int $id)
     {
-        return response()->json(['success' => true, 'data' => SalaryPayroll::findOrFail($id)]);
+        $payroll = SalaryPayroll::with('referrer.dsrProfile')->findOrFail($id);
+        BranchScope::ensureBranch($request->user(), $payroll->referrer?->dsrProfile?->branch_id);
+        return response()->json(['success' => true, 'data' => $payroll]);
     }
 
     public function update(Request $request, int $id)
     {
         $payroll = DB::transaction(function () use ($request, $id) {
-            $payroll = SalaryPayroll::whereKey($id)->lockForUpdate()->firstOrFail();
+            $payroll = SalaryPayroll::with('referrer.dsrProfile')->whereKey($id)->lockForUpdate()->firstOrFail();
+            BranchScope::ensureBranch($request->user(), $payroll->referrer?->dsrProfile?->branch_id);
             $data = $this->input($request, $payroll);
             if ((int) $data['referrer_id'] !== (int) $payroll->referrer_id || $data['pay_period'] !== $payroll->pay_period) {
                 throw ValidationException::withMessages(['pay_period' => 'Create a separate draft for a different representative or pay period.']);
@@ -113,10 +122,11 @@ class PayrollController extends Controller
         return response()->json(['success' => true, 'data' => $payroll]);
     }
 
-    public function destroy(int $id)
+    public function destroy(Request $request, int $id)
     {
-        DB::transaction(function () use ($id) {
-            $payroll = SalaryPayroll::whereKey($id)->lockForUpdate()->firstOrFail();
+        DB::transaction(function () use ($request, $id) {
+            $payroll = SalaryPayroll::with('referrer.dsrProfile')->whereKey($id)->lockForUpdate()->firstOrFail();
+            BranchScope::ensureBranch($request->user(), $payroll->referrer?->dsrProfile?->branch_id);
             if ($payroll->payment_status !== 'DRAFT') {
                 throw ValidationException::withMessages(['payroll' => 'Only draft payrolls can be deleted.']);
             }

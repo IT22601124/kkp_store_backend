@@ -10,6 +10,7 @@ use App\Models\RepStock;
 use App\Models\StockMovement;
 use App\Models\Item;
 use App\Models\User;
+use App\Services\BranchScope;
 use App\Traits\FirebaseNotification;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -19,9 +20,11 @@ use Throwable;
 class StockTransferController extends Controller
 {
     use FirebaseNotification;
-    public function index()
+    public function index(Request $request)
     {
+        $scopedBranchId = BranchScope::branchId($request->user());
         $transfers = StockTransfer::with(['fromBranch', 'toReferrer', 'items.item'])
+            ->when($scopedBranchId !== null, fn ($q) => $q->where('from_branch_id', $scopedBranchId))
             ->orderBy('id', 'desc')
             ->get();
 
@@ -46,6 +49,8 @@ class StockTransferController extends Controller
 
         try {
             $request->validate(['request_key' => 'nullable|uuid']);
+            BranchScope::ensureBranch($request->user(), $validated['from_branch_id']);
+            BranchScope::ensureRep($request->user(), (int) $validated['to_referrer_id']);
             [, $transfer] = app(\App\Services\StockIssuance::class)->issue((int) $validated['from_branch_id'],
                 (int) $validated['to_referrer_id'], $validated['items'], $request->user(), null,
                 $request->input('request_key'), $validated['notes'] ?? null);
@@ -101,6 +106,8 @@ class StockTransferController extends Controller
                 'message' => 'Stock transfer transmitted successfully',
                 'data' => $transfer
             ], 201);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {
+            throw $he;
         } catch (\Illuminate\Validation\ValidationException $e) {
             throw $e;
         } catch (\Exception $e) {
@@ -111,7 +118,7 @@ class StockTransferController extends Controller
         }
     }
 
-    public function show($id)
+    public function show(Request $request, $id)
     {
         try {
             $transfer = StockTransfer::with(['fromBranch', 'toReferrer', 'items.item'])->find($id);
@@ -122,12 +129,15 @@ class StockTransferController extends Controller
                     'message' => 'Stock transfer not found'
                 ], 404);
             }
+            BranchScope::ensureBranch($request->user(), $transfer->from_branch_id);
 
             return response()->json([
                 'success' => true,
                 'message' => 'Stock transfer retrieved successfully',
                 'data' => $transfer
             ]);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {
+            throw $he;
         } catch (\Illuminate\Validation\ValidationException $e) {
             throw $e;
         } catch (\Exception $e) {

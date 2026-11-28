@@ -6,6 +6,7 @@ use App\Models\Branch;
 use App\Models\GoodsReceivedNote;
 use App\Models\Item;
 use App\Models\User;
+use App\Services\BranchScope;
 use App\Services\GrnPayment;
 use App\Services\WarehouseLedger;
 use Illuminate\Http\Request;
@@ -14,14 +15,20 @@ use Illuminate\Validation\ValidationException;
 
 class GrnController extends Controller
 {
-    public function index()
+    public function index(Request $request)
     {
-        return response()->json(['success' => true, 'data' => GoodsReceivedNote::with(['branch', 'items.item', 'bankAccount'])->latest('id')->get()]);
+        $scopedBranchId = BranchScope::branchId($request->user());
+        $grns = GoodsReceivedNote::with(['branch', 'items.item', 'bankAccount'])
+            ->when($scopedBranchId !== null, fn ($q) => $q->where('branch_id', $scopedBranchId))
+            ->latest('id')->get();
+        return response()->json(['success' => true, 'data' => $grns]);
     }
 
-    public function show(int $id)
+    public function show(Request $request, int $id)
     {
-        return response()->json(['success' => true, 'data' => GoodsReceivedNote::with(['branch', 'items.item', 'bankAccount'])->findOrFail($id)]);
+        $grn = GoodsReceivedNote::with(['branch', 'items.item', 'bankAccount'])->findOrFail($id);
+        BranchScope::ensureBranch($request->user(), $grn->branch_id);
+        return response()->json(['success' => true, 'data' => $grn]);
     }
 
     private function input(Request $request, bool $update = false): array
@@ -55,13 +62,18 @@ class GrnController extends Controller
     {
         $method = $data['payment_method'] ?? $grn?->payment_method;
         $bankId = array_key_exists('bank_account_id', $data) ? $data['bank_account_id'] : $grn?->bank_account_id;
+        $branchId = (int) ($data['branch_id'] ?? $grn?->branch_id ?? 0);
         if (in_array($method, ['BANK', 'CHEQUE'], true)) {
             if (!$bankId) {
                 throw ValidationException::withMessages(['bank_account_id' => 'Select a bank account for bank or cheque payments.']);
             }
+            $account = \App\Models\BankAccount::find($bankId);
             // Allow an existing receipt to retain its account after deactivation.
-            if ($bankId != $grn?->bank_account_id && !\App\Models\BankAccount::active()->whereKey($bankId)->exists()) {
+            if (!$account || ($bankId != $grn?->bank_account_id && !$account->is_active)) {
                 throw ValidationException::withMessages(['bank_account_id' => 'Select an active bank account.']);
+            }
+            if ($account->branch_id !== null && $branchId > 0 && (int) $account->branch_id !== $branchId) {
+                throw ValidationException::withMessages(['bank_account_id' => 'Select a bank account assigned to the selected branch.']);
             }
         } elseif ($bankId && array_key_exists('bank_account_id', $data)) {
             throw ValidationException::withMessages(['bank_account_id' => 'A bank account is only valid for bank or cheque payments.']);
@@ -93,6 +105,7 @@ class GrnController extends Controller
     public function store(Request $request)
     {
         $data = $this->input($request);
+        BranchScope::ensureBranch($request->user(), $data['branch_id']);
         $grn = DB::transaction(function () use ($data, $request) {
             if (isset($data['request_key'])) {
                 User::whereKey($request->user()->id)->lockForUpdate()->firstOrFail();
@@ -130,6 +143,10 @@ class GrnController extends Controller
         unset($data['request_key']);
         $grn = DB::transaction(function () use ($data, $request, $id) {
             $grn = GoodsReceivedNote::whereKey($id)->lockForUpdate()->firstOrFail();
+            BranchScope::ensureBranch($request->user(), $grn->branch_id);
+            if (isset($data['branch_id'])) {
+                BranchScope::ensureBranch($request->user(), $data['branch_id']);
+            }
             $data = $this->payment($data, $grn);
             if (isset($data['status']) && $data['status'] !== 'VERIFIED') {
                 throw ValidationException::withMessages(['status' => 'Received stock cannot be changed back to pending.']);
@@ -156,6 +173,7 @@ class GrnController extends Controller
     {
         DB::transaction(function () use ($request, $id) {
             $grn = GoodsReceivedNote::whereKey($id)->lockForUpdate()->firstOrFail();
+            BranchScope::ensureBranch($request->user(), $grn->branch_id);
             $this->apply($grn, $grn->items->toArray(), [], $grn->branch_id, $request->user()->name);
             app(GrnPayment::class)->sync($grn, true);
             $grn->delete();

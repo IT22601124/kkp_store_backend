@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Http\Traits\ApiResponse;
 use App\Models\Branch;
+use App\Services\BranchScope;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
@@ -16,12 +17,15 @@ class BranchController extends Controller
     /**
      * Display a listing of branches.
      */
-    public function index()
+    public function index(Request $request)
     {
         try {
+            $scopedBranchId = BranchScope::branchId($request->user());
             $branches = Branch::with(['stocks' => function ($q) {
                 $q->whereNull('referrer_id');
-            }])->latest()->get()->map(function ($branch) {
+            }])
+                ->when($scopedBranchId !== null, fn ($q) => $q->whereKey($scopedBranchId))
+                ->latest()->get()->map(function ($branch) {
                 $actualStockSum = (float) $branch->stocks->sum(function ($s) {
                     return (float) ($s->total_value ?? ($s->quantity * $s->unit_cost));
                 });
@@ -51,6 +55,7 @@ class BranchController extends Controller
      */
     public function store(Request $request)
     {
+        BranchScope::requireGlobalAdmin($request->user());
         try {
             $validated = $request->validate([
                 'name' => 'required|string|max:255',
@@ -83,8 +88,9 @@ class BranchController extends Controller
     /**
      * Display the specified branch.
      */
-    public function show($id)
+    public function show(Request $request, $id)
     {
+        BranchScope::ensureBranch($request->user(), $id);
         try {
             $branch = Branch::with(['stocks' => function ($q) {
                 $q->whereNull('referrer_id')->with('item.category');
@@ -109,6 +115,8 @@ class BranchController extends Controller
                 'Branch details retrieved successfully',
                 200
             );
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {
+            throw $he;
         } catch (Throwable $th) {
             return $this->errorResponse(
                 'Failed to retrieve branch',
@@ -123,6 +131,7 @@ class BranchController extends Controller
      */
     public function update(Request $request, $id)
     {
+        BranchScope::requireGlobalAdmin($request->user());
         try {
             $branch = Branch::find($id);
 
@@ -170,8 +179,9 @@ class BranchController extends Controller
     /**
      * Remove the specified branch.
      */
-    public function destroy($id)
+    public function destroy(Request $request, $id)
     {
+        BranchScope::requireGlobalAdmin($request->user());
         try {
             $branch = Branch::find($id);
 

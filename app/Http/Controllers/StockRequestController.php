@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Events\StockRequestCreated;
 use App\Http\Traits\ApiResponse;
 use App\Models\StockRequest;
+use App\Services\BranchScope;
 use App\Traits\FirebaseNotification;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -18,13 +19,22 @@ class StockRequestController extends Controller
     /** List requests. Rep accounts only see their own requests. */
     public function index(Request $request)
     {
-        $query = StockRequest::with(['rep', 'branch', 'items.item'])
+        $query = StockRequest::with(['rep.dsrProfile', 'branch', 'items.item'])
             ->orderByDesc('id');
 
         if ($request->user()->role === 'DSR_REP') {
             $query->where('rep_id', $request->user()->id);
+        } elseif (($scopedBranchId = BranchScope::branchId($request->user())) !== null) {
+            $query->where('branch_id', $scopedBranchId);
+            if ($request->filled('rep_id')) {
+                $query->where('rep_id', $request->query('rep_id'));
+            }
         } elseif ($request->filled('rep_id')) {
             $query->where('rep_id', $request->query('rep_id'));
+        }
+
+        if (BranchScope::branchId($request->user()) === null && $request->filled('branch_id') && is_numeric($request->query('branch_id'))) {
+            $query->where('branch_id', (int) $request->query('branch_id'));
         }
 
         if ($request->filled('status')) {
@@ -123,6 +133,7 @@ class StockRequestController extends Controller
         if ($request->user()->role === 'DSR_REP' && $stockRequest->rep_id !== $request->user()->id) {
             return $this->errorResponse('Stock request not found', 404);
         }
+        BranchScope::ensureBranch($request->user(), $stockRequest->branch_id);
 
         return $this->successResponse(
             $stockRequest->load(['rep', 'branch', 'items.item']),
@@ -145,6 +156,7 @@ class StockRequestController extends Controller
             if ($request->user()->role === 'DSR_REP' && $stockRequest->rep_id !== $request->user()->id) {
                 return $this->errorResponse('Stock request not found', 404);
             }
+            BranchScope::ensureBranch($request->user(), $stockRequest->branch_id);
 
             $targetStatus = $validated['status'] === 'ACCEPTED' ? 'APPROVED' : $validated['status'];
             if ($targetStatus !== 'APPROVED' && \App\Models\StockTransfer::where('request_id', $stockRequest->id)->exists()) {

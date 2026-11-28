@@ -596,4 +596,253 @@ class WebWorkflowTest extends TestCase
             ->assertJsonPath('data.target_month', '2026-10');
     }
 
+    public function test_bank_accounts_and_treasury_summary_support_branch_assignment(): void
+    {
+        $data = $this->fixture();
+        $branchA = $data['branch'];
+        $branchB = Branch::create(['name' => 'North', 'code' => 'NORTH']);
+
+        $accA = $this->postJson('/api/v1/bank-accounts', [
+            'branch_id' => $branchA->id,
+            'bank_name' => 'Bank A',
+            'account_number' => 'BR-A-001',
+            'account_name' => 'Branch A Account',
+            'current_balance' => 1500,
+        ])->assertCreated()->assertJsonPath('data.branch_id', $branchA->id)->json('data');
+
+        $this->postJson('/api/v1/bank-accounts', [
+            'branch_id' => $branchB->id,
+            'bank_name' => 'Bank B',
+            'account_number' => 'BR-B-001',
+            'account_name' => 'Branch B Account',
+            'current_balance' => 800,
+        ])->assertCreated();
+
+        $this->postJson('/api/v1/bank-accounts', [
+            'bank_name' => 'Shared HO',
+            'account_number' => 'HO-001',
+            'account_name' => 'Head Office',
+            'current_balance' => 400,
+        ])->assertCreated()->assertJsonPath('data.branch_id', null);
+
+        $this->getJson('/api/v1/bank-accounts?branch_id='.$branchA->id)
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $accA['id']);
+
+        $this->getJson('/api/v1/bank-accounts?branch_id=shared')
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.account_number', 'HO-001');
+
+        $this->postJson('/api/grn', [
+            'branch_id' => $branchB->id,
+            'supplier_invoice_no' => 'CASH-B',
+            'payment_method' => 'CASH',
+            'items' => [['item_id' => $data['item']->id, 'quantity_received' => 4, 'unit_price' => 50]],
+        ])->assertCreated();
+
+        $this->getJson('/api/v1/bank-accounts-summary')
+            ->assertOk()
+            ->assertJsonPath('data.total_balance', 2700)
+            ->assertJsonPath('data.unassigned_bank_balance', 400)
+            ->assertJsonPath('data.grn_cash_payments', 200)
+            ->assertJsonPath('data.grn_cash_payments_by_branch.'.$branchB->id, 200)
+            ->assertJsonPath('data.branch_summary.0.bank_balance', 1500)
+            ->assertJsonPath('data.branch_summary.1.bank_balance', 800)
+            ->assertJsonPath('data.branch_summary.1.grn_cash_payments', 200);
+
+        $this->putJson('/api/v1/bank-accounts/'.$accA['id'], ['branch_id' => $branchB->id])
+            ->assertOk()
+            ->assertJsonPath('data.branch_id', $branchB->id);
+    }
+
+    public function test_grn_active_bank_accounts_and_validation_enforce_branch_scope(): void
+    {
+        $data = $this->fixture();
+        $branchA = $data['branch'];
+        $branchB = Branch::create(['name' => 'South', 'code' => 'SOUTH']);
+
+        $accA = BankAccount::create([
+            'branch_id' => $branchA->id,
+            'bank_name' => 'Branch A Bank',
+            'account_name' => 'Branch A',
+            'account_number' => 'GRN-A-1',
+            'currency' => 'LKR',
+            'is_active' => true,
+            'current_balance' => 1000,
+        ]);
+        $accB = BankAccount::create([
+            'branch_id' => $branchB->id,
+            'bank_name' => 'Branch B Bank',
+            'account_name' => 'Branch B',
+            'account_number' => 'GRN-B-1',
+            'currency' => 'LKR',
+            'is_active' => true,
+            'current_balance' => 1000,
+        ]);
+
+        $this->getJson('/api/v1/bank-accounts/active?branch_id='.$branchA->id)
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $accA->id);
+
+        $this->getJson('/api/v1/bank-accounts/active?branch_id='.$branchB->id)
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $accB->id);
+
+        $this->postJson('/api/grn', [
+            'branch_id' => $branchB->id,
+            'supplier_invoice_no' => 'WRONG-BRANCH-BANK',
+            'payment_method' => 'BANK',
+            'bank_account_id' => $accA->id,
+            'items' => [['item_id' => $data['item']->id, 'quantity_received' => 2, 'unit_price' => 50]],
+        ])->assertUnprocessable()->assertJsonValidationErrors('bank_account_id');
+
+        $this->postJson('/api/grn', [
+            'branch_id' => $branchB->id,
+            'supplier_invoice_no' => 'RIGHT-BRANCH-BANK',
+            'payment_method' => 'BANK',
+            'bank_account_id' => $accB->id,
+            'items' => [['item_id' => $data['item']->id, 'quantity_received' => 2, 'unit_price' => 50]],
+        ])->assertCreated()->assertJsonPath('data.bank_account_id', $accB->id);
+    }
+
+    public function test_rep_registration_and_update_support_two_phone_numbers(): void
+    {
+        $data = $this->fixture();
+
+        $created = $this->postJson('/api/reps', [
+            'name' => 'Two Phone Rep',
+            'email' => 'twophone@example.com',
+            'phone' => '0771112233',
+            'secondary_phone' => '0712223344',
+            'rep_code' => 'DSR-TWO',
+            'branch_id' => $data['branch']->id,
+            'assigned_route_id' => $data['route']->id,
+        ])->assertCreated()
+            ->assertJsonPath('data.phone', '0771112233')
+            ->assertJsonPath('data.secondary_phone', '0712223344')
+            ->json('data');
+
+        $this->postJson('/api/reps', [
+            'name' => 'Duplicate Secondary Rep',
+            'email' => 'dupsec@example.com',
+            'phone' => '0774445566',
+            'secondary_phone' => '0774445566',
+            'rep_code' => 'DSR-DUP',
+            'branch_id' => $data['branch']->id,
+        ])->assertUnprocessable()->assertJsonValidationErrors('secondary_phone');
+
+        $this->putJson('/api/reps/'.$created['id'], [
+            'secondary_phone' => '0759998877',
+        ])->assertOk()->assertJsonPath('data.secondary_phone', '0759998877');
+
+        $this->putJson('/api/reps/'.$created['id'], [
+            'secondary_phone' => '',
+        ])->assertOk()->assertJsonPath('data.secondary_phone', null);
+    }
+
+    public function test_agent_can_manage_branch_admins_and_branch_admin_sees_only_their_branch(): void
+    {
+        $data = $this->fixture();
+        $branchA = $data['branch'];
+        $branchB = Branch::create(['name' => 'Branch B', 'code' => 'BRB']);
+        $routeB = Route::create(['branch_id' => $branchB->id, 'route_name' => 'Route B', 'route_code' => 'RTB']);
+        $repB = User::factory()->create(['role' => 'DSR_REP']);
+        DsrProfile::create([
+            'user_id' => $repB->id,
+            'rep_code' => 'REPB',
+            'branch_id' => $branchB->id,
+            'assigned_route_id' => $routeB->id,
+            'dsr_status' => 'ACTIVE',
+        ]);
+        $shopB = Shop::create(['route_id' => $routeB->id, 'shop_code' => 'SB1', 'shop_name' => 'Shop B', 'created_by' => $repB->id]);
+
+        $bankA = BankAccount::create([
+            'branch_id' => $branchA->id,
+            'bank_name' => 'Bank A',
+            'account_name' => 'Acct A',
+            'account_number' => 'BA-1',
+            'currency' => 'LKR',
+            'is_active' => true,
+            'current_balance' => 1000,
+        ]);
+        $bankB = BankAccount::create([
+            'branch_id' => $branchB->id,
+            'bank_name' => 'Bank B',
+            'account_name' => 'Acct B',
+            'account_number' => 'BB-1',
+            'currency' => 'LKR',
+            'is_active' => true,
+            'current_balance' => 2500,
+        ]);
+
+        // Agent creates a Branch Admin for Branch B
+        $createdAdmin = $this->postJson('/api/branch-admins', [
+            'name' => 'Branch B Manager',
+            'phone' => '0779990001',
+            'branch_id' => $branchB->id,
+            'password' => 'secret123',
+        ])->assertCreated()
+            ->assertJsonPath('data.role', 'BRANCH_ADMIN')
+            ->assertJsonPath('data.branch_id', $branchB->id)
+            ->json('data');
+
+        $this->getJson('/api/branch-admins')->assertOk()->assertJsonCount(1, 'data');
+
+        // Agent can still see both branches, both reps, and both bank accounts
+        $this->getJson('/api/branches')->assertOk()->assertJsonCount(2, 'data');
+        $this->getJson('/api/reps')->assertOk()->assertJsonCount(2, 'data');
+        $this->getJson('/api/v1/bank-accounts')->assertOk()->assertJsonCount(2, 'data');
+
+        // Branch Admin logs in via /api/login
+        $loginResponse = $this->postJson('/api/login', [
+            'phone' => '0779990001',
+            'password' => 'secret123',
+        ])->assertOk()
+            ->assertJsonPath('data.user.role', 'BRANCH_ADMIN')
+            ->assertJsonPath('data.user.branch_id', $branchB->id);
+        $this->assertNotEmpty($loginResponse->json('data.token'));
+
+        // Act as Branch B Admin
+        $branchAdmin = User::findOrFail($createdAdmin['id']);
+        Sanctum::actingAs($branchAdmin);
+
+        // Read scopes: only Branch B data is returned
+        $this->getJson('/api/branches')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $branchB->id);
+        $this->getJson('/api/reps')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $repB->id);
+        $this->getJson('/api/routes')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $routeB->id);
+        $this->getJson('/api/shops')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $shopB->id);
+        $this->getJson('/api/v1/bank-accounts')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $bankB->id);
+        $this->getJson('/api/v1/bank-accounts-summary')->assertOk()->assertJsonPath('data.total_balance', 2500);
+
+        // Cross-branch & global-admin actions are blocked with 403
+        $this->getJson('/api/branch-admins')->assertForbidden();
+        $this->postJson('/api/branches', ['name' => 'New', 'code' => 'NEW'])->assertForbidden();
+        $this->getJson('/api/branches/'.$branchA->id)->assertForbidden();
+        $this->getJson('/api/reps/'.$data['rep']->id)->assertForbidden();
+        $this->getJson('/api/v1/bank-accounts/'.$bankA->id)->assertForbidden();
+        $this->postJson('/api/grn', [
+            'branch_id' => $branchA->id,
+            'supplier_invoice_no' => 'INV-X',
+            'items' => [['item_id' => $data['item']->id, 'quantity_received' => 1, 'unit_price' => 50]],
+        ])->assertForbidden();
+
+        // Branch B GRN succeeds
+        $this->postJson('/api/grn', [
+            'branch_id' => $branchB->id,
+            'supplier_invoice_no' => 'INV-B',
+            'payment_method' => 'BANK',
+            'bank_account_id' => $bankB->id,
+            'items' => [['item_id' => $data['item']->id, 'quantity_received' => 2, 'unit_price' => 50]],
+        ])->assertCreated();
+
+        // Agent can update/deactivate the branch admin
+        Sanctum::actingAs($data['agent']);
+        $this->putJson('/api/branch-admins/'.$branchAdmin->id, ['status' => 'INACTIVE'])
+            ->assertOk()->assertJsonPath('data.status', 'INACTIVE');
+    }
+
 }

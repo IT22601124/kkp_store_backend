@@ -48,16 +48,20 @@ class AuthController extends Controller
                 );
             }
 
-            // 4. Check if user is an AGENT
-            if ($user->role !== 'AGENT') {
+            // 4. Check if user is allowed to access the web portal (AGENT, SYSTEM_ADMIN, or BRANCH_ADMIN)
+            if (!in_array($user->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN'], true)) {
                 return $this->errorResponse(
-                    'Access denied. Only agent accounts are allowed to log into this system.',
+                    'Access denied. Only agent or branch admin accounts are allowed to log into this system.',
                     403
                 );
             }
 
             if (strtoupper($user->status) !== 'ACTIVE') {
                 return $this->errorResponse('Your account is inactive', 403);
+            }
+
+            if ($user->role === 'BRANCH_ADMIN' && !$user->branch_id) {
+                return $this->errorResponse('Your branch admin account is not assigned to a branch.', 403);
             }
 
             // 4. Create authentication token
@@ -68,6 +72,7 @@ class AuthController extends Controller
             if (!empty($fcmToken)) {
                 $user->update(['fcm_token' => $fcmToken]);
             }
+            $user->load('branch:id,name,code');
             // 5. Return successful response
             return $this->successResponse(
                 [
@@ -118,7 +123,7 @@ class AuthController extends Controller
     public function checkToken(Request $request)
     {
         try {
-            $user = $request->user();
+            $user = $request->user()->load('branch:id,name,code');
             return $this->successResponse(
                 [
                     'valid' => true,

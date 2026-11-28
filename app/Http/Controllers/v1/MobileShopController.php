@@ -127,6 +127,12 @@ class MobileShopController extends Controller
             && (!$shop || (int) $routeId !== (int) $shop->route_id)) {
             abort(403, 'Use your assigned route.');
         }
+        if ($user->isBranchAdmin()) {
+            $route = Route::find($routeId);
+            if (!$route || (int) $route->branch_id !== (int) $user->branch_id) {
+                abort(403, 'Use a route belonging to your assigned branch.');
+            }
+        }
         if (isset($data['current_credit_balance']) && (float) $data['current_credit_balance'] !== (float) ($shop?->current_credit_balance ?? 0)) {
             throw ValidationException::withMessages(['current_credit_balance' => 'Record debt through invoices and collections.']);
         }

@@ -6,22 +6,31 @@ use App\Models\BankAccount;
 use App\Models\BankFundTransfer;
 use App\Models\DsrBankDeposit;
 use App\Models\User;
+use App\Services\BranchScope;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 class BankLedgerController extends Controller
 {
-    public function deposits()
+    public function deposits(Request $request)
     {
-        return response()->json(['success' => true, 'data' => DsrBankDeposit::with(['bankAccount', 'rep'])->latest('id')->get()]);
+        $scopedBranchId = BranchScope::branchId($request->user());
+        $rows = DsrBankDeposit::with(['bankAccount', 'rep.dsrProfile'])
+            ->when($scopedBranchId !== null, fn ($q) => $q->where(function ($sub) use ($scopedBranchId) {
+                $sub->whereHas('bankAccount', fn ($bq) => $bq->where('branch_id', $scopedBranchId))
+                    ->orWhereHas('rep.dsrProfile', fn ($pq) => $pq->where('branch_id', $scopedBranchId));
+            }))
+            ->latest('id')->get();
+        return response()->json(['success' => true, 'data' => $rows]);
     }
 
     public function verifyDeposit(Request $request, int $id)
     {
         $data = $request->validate(['status' => 'required|in:VERIFIED,REJECTED', 'notes' => 'nullable|string|max:2000']);
         $deposit = DB::transaction(function () use ($request, $id, $data) {
-            $deposit = DsrBankDeposit::findOrFail($id);
+            $deposit = DsrBankDeposit::with(['bankAccount', 'rep.dsrProfile'])->findOrFail($id);
+            BranchScope::ensureBranch($request->user(), $deposit->bankAccount?->branch_id ?? $deposit->rep?->dsrProfile?->branch_id);
             // Serialize with settlement replacement, which also locks this owner first.
             if ($deposit->rep_id) {
                 User::whereKey($deposit->rep_id)->lockForUpdate()->first();
@@ -43,9 +52,16 @@ class BankLedgerController extends Controller
         return response()->json(['success' => true, 'data' => $deposit]);
     }
 
-    public function transfers()
+    public function transfers(Request $request)
     {
-        return response()->json(['success' => true, 'data' => BankFundTransfer::with(['fromAccount', 'toAccount'])->latest('id')->get()]);
+        $scopedBranchId = BranchScope::branchId($request->user());
+        $rows = BankFundTransfer::with(['fromAccount', 'toAccount'])
+            ->when($scopedBranchId !== null, fn ($q) => $q->where(function ($sub) use ($scopedBranchId) {
+                $sub->whereHas('fromAccount', fn ($bq) => $bq->where('branch_id', $scopedBranchId))
+                    ->orWhereHas('toAccount', fn ($bq) => $bq->where('branch_id', $scopedBranchId));
+            }))
+            ->latest('id')->get();
+        return response()->json(['success' => true, 'data' => $rows]);
     }
 
     public function transfer(Request $request)
@@ -75,6 +91,8 @@ class BankLedgerController extends Controller
             }
             $from = $accounts[$data['from_bank_account_id']];
             $to = $accounts[$data['to_bank_account_id']];
+            BranchScope::ensureBranch($request->user(), $from->branch_id, 'You can only transfer from accounts in your assigned branch.');
+            BranchScope::ensureBranch($request->user(), $to->branch_id, 'You can only transfer to accounts in your assigned branch.');
             if (!$from->is_active || !$to->is_active || $from->currency !== $to->currency) {
                 throw ValidationException::withMessages(['accounts' => 'Use active accounts in the same currency.']);
             }

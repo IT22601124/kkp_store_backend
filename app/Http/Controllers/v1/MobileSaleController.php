@@ -16,6 +16,7 @@ use App\Models\Sale;
 use App\Models\SalePayment;
 use App\Models\Shop;
 use App\Models\User;
+use App\Services\BranchScope;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
@@ -186,6 +187,9 @@ class MobileSaleController extends Controller
             $user = $request->user();
             $repId = $user->role === 'DSR_REP' ? $user->id : (int) $request->query('rep_id', $user->id);
             $request->validate(['date' => 'nullable|date_format:Y-m-d', 'rep_id' => 'nullable|integer|exists:users,id']);
+            if ($user->isBranchAdmin() && $repId) {
+                BranchScope::ensureRep($user, (int) $repId);
+            }
             $date = $request->query('date', now()->format('Y-m-d'));
 
             // Check if settlement sheet is already submitted & stored in database for this date and rep
@@ -263,7 +267,10 @@ class MobileSaleController extends Controller
                 'manual_entry' => 'nullable|boolean',
             ]);
 
-            $manualEntry = $user->role === 'AGENT' && $request->boolean('manual_entry');
+            $manualEntry = in_array($user->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN'], true) && $request->boolean('manual_entry');
+            if ($user->isBranchAdmin() && $repId) {
+                BranchScope::ensureRep($user, (int) $repId);
+            }
 
             if (!$repId) {
                 return $this->errorResponse('Rep ID is required to submit settlement sheet', 422);
@@ -485,9 +492,11 @@ class MobileSaleController extends Controller
     /** List all daily settlement sheets for admin/supervisor audit. */
     public function getAllDailySettlements(Request $request)
     {
-        abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN']), 403);
+        abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN']), 403);
         try {
-            $query = DailySettlement::with(['items.item', 'rep', 'dsrTrip', 'bankDeposits.bankAccount']);
+            $scopedBranchId = BranchScope::branchId($request->user());
+            $query = DailySettlement::with(['items.item', 'rep.dsrProfile', 'dsrTrip.route', 'bankDeposits.bankAccount'])
+                ->when($scopedBranchId !== null, fn ($q) => $q->whereHas('rep.dsrProfile', fn ($pq) => $pq->where('branch_id', $scopedBranchId)));
 
             if ($request->has('rep_id')) {
                 $query->where('rep_id', $request->query('rep_id'));
@@ -527,13 +536,14 @@ class MobileSaleController extends Controller
     /** Update daily settlement approval status. */
     public function updateDailySettlementStatus(Request $request, $id)
     {
-        abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN']), 403);
+        abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN']), 403);
         try {
-            $settlement = DailySettlement::with(['items.item', 'rep', 'dsrTrip', 'bankDeposits.bankAccount'])->find($id);
+            $settlement = DailySettlement::with(['items.item', 'rep.dsrProfile', 'dsrTrip', 'bankDeposits.bankAccount'])->find($id);
 
             if (!$settlement) {
                 return $this->errorResponse('Daily settlement record not found', 404);
             }
+            BranchScope::ensureBranch($request->user(), $settlement->rep?->dsrProfile?->branch_id);
 
             $validator = Validator::make($request->all(), [
                 'status' => 'required|string|in:SUBMITTED,APPROVED,REJECTED,PENDING',

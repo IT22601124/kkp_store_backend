@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\MonthlyTarget;
 use App\Models\Sale;
 use App\Models\User;
+use App\Services\BranchScope;
 use Illuminate\Http\Request;
 use Carbon\Carbon;
 
@@ -68,7 +69,10 @@ class TargetController extends Controller
 
     public function index(Request $request)
     {
-        $query = MonthlyTarget::with('referrer')->orderBy('target_month', 'desc')->orderBy('id', 'desc');
+        $scopedBranchId = BranchScope::branchId($request->user());
+        $query = MonthlyTarget::with('referrer')
+            ->when($scopedBranchId !== null, fn ($q) => $q->whereHas('referrer.dsrProfile', fn ($pq) => $pq->where('branch_id', $scopedBranchId)))
+            ->orderBy('target_month', 'desc')->orderBy('id', 'desc');
 
         if ($request->has('referrer_id')) {
             $query->where('referrer_id', $request->query('referrer_id'));
@@ -116,6 +120,9 @@ class TargetController extends Controller
         if (isset($data['referrer_id']) && User::findOrFail($data['referrer_id'])->role !== 'DSR_REP') {
             throw \Illuminate\Validation\ValidationException::withMessages(['referrer_id'=>'Select a sales representative.']);
         }
+        if (isset($data['referrer_id'])) {
+            BranchScope::ensureRep($request->user(), (int) $data['referrer_id']);
+        }
         return $data;
     }
 
@@ -126,17 +133,19 @@ class TargetController extends Controller
         return response()->json(['success'=>true, 'data'=>$this->formatTarget($target->load('referrer'))], 201);
     }
 
-    public function show($id)
+    public function show(Request $request, $id)
     {
-        $target = MonthlyTarget::with('referrer')->find($id);
+        $target = MonthlyTarget::with('referrer.dsrProfile')->find($id);
         if (!$target) return response()->json(['success' => false, 'message' => 'Target not found'], 404);
+        BranchScope::ensureBranch($request->user(), $target->referrer?->dsrProfile?->branch_id);
         return response()->json(['success' => true, 'data' => $this->formatTarget($target)]);
     }
 
     public function update(Request $request, $id)
     {
-        $target = MonthlyTarget::find($id);
+        $target = MonthlyTarget::with('referrer.dsrProfile')->find($id);
         if (!$target) return response()->json(['success' => false, 'message' => 'Target not found'], 404);
+        BranchScope::ensureBranch($request->user(), $target->referrer?->dsrProfile?->branch_id);
 
         $payload = $this->input($request, true);
         if (isset($payload['referrer_id']) || isset($payload['target_month'])) {
@@ -150,10 +159,13 @@ class TargetController extends Controller
         return response()->json(['success' => true, 'message' => 'Monthly target updated successfully', 'data' => $this->formatTarget($target)]);
     }
 
-    public function destroy($id)
+    public function destroy(Request $request, $id)
     {
-        $target = MonthlyTarget::find($id);
-        if ($target) $target->delete();
+        $target = MonthlyTarget::with('referrer.dsrProfile')->find($id);
+        if ($target) {
+            BranchScope::ensureBranch($request->user(), $target->referrer?->dsrProfile?->branch_id);
+            $target->delete();
+        }
         return response()->json(['success' => true, 'message' => 'Target deleted successfully']);
     }
 }

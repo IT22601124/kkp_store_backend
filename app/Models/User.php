@@ -24,8 +24,10 @@ class User extends Authenticatable
         'name',
         'email',
         'phone',
+        'secondary_phone',
         'password',
         'role',
+        'branch_id',
         'status',
         'fcm_token',
         'avatar_path',
@@ -51,9 +53,25 @@ class User extends Authenticatable
     protected function casts(): array
     {
         return [
+            'branch_id' => 'integer',
             'email_verified_at' => 'datetime',
             'password' => 'hashed',
         ];
+    }
+
+    public function isBranchAdmin(): bool
+    {
+        return $this->role === 'BRANCH_ADMIN';
+    }
+
+    public function isGlobalAdmin(): bool
+    {
+        return in_array($this->role, ['AGENT', 'SYSTEM_ADMIN'], true);
+    }
+
+    public function branch()
+    {
+        return $this->belongsTo(Branch::class, 'branch_id');
     }
 
     public function getAvatarUrlAttribute(): ?string
