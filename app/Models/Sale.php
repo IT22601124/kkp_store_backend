@@ -27,11 +27,13 @@ class Sale extends Model
         'total_amount',
         'paid_amount',
         'due_amount',
+        'payment_due_date',
         'notes',
     ];
 
     protected $casts = [
         'sale_date' => 'datetime',
+        'payment_due_date' => 'date:Y-m-d',
         'subtotal' => 'decimal:2',
         'discount' => 'decimal:2',
         'tax' => 'decimal:2',

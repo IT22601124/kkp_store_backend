@@ -53,4 +53,11 @@ class Shop extends Model
     {
         return $this->hasMany(Sale::class, 'shop_id');
     }
+
+    public function unpaidCreditSales()
+    {
+        return $this->hasMany(Sale::class, 'shop_id')
+            ->where('status', 'COMPLETED')
+            ->where('due_amount', '>', 0);
+    }
 }

@@ -221,6 +221,8 @@ class SaleController extends Controller
             'branch_id' => 'nullable|integer|exists:branches,id',
             'dsr_trip_id' => 'nullable|integer|exists:dsr_trips,id',
             'sale_date' => 'nullable|date',
+            'payment_due_date' => 'nullable|date',
+            'due_date' => 'nullable|date',
             'payment_type' => 'nullable|string|in:CASH,CREDIT,CHEQUE,ONLINE,CARD,SPLIT,BANK_TRANSFER,TRANSFER',
             'status' => 'nullable|string|in:PENDING,COMPLETED,CANCELLED',
             'discount' => 'nullable|numeric|min:0',
@@ -398,6 +400,10 @@ class SaleController extends Controller
                 }
 
                 $dueAmount = round($totalAmount - $paidAmount, 2);
+                $rawPaymentDueDate = $request->input('payment_due_date') ?? $request->input('due_date');
+                $paymentDueDate = ($rawPaymentDueDate && ($dueAmount > 0 || $paymentType === 'CREDIT'))
+                    ? \Illuminate\Support\Carbon::parse($rawPaymentDueDate)->format('Y-m-d')
+                    : null;
                 $saleCode = 'SALE-' . now()->format('Ymd') . '-' . strtoupper(bin2hex(random_bytes(8)));
 
                 $saleRecord = Sale::create([
@@ -416,6 +422,7 @@ class SaleController extends Controller
                     'total_amount' => $totalAmount,
                     'paid_amount' => $paidAmount,
                     'due_amount' => $dueAmount,
+                    'payment_due_date' => $paymentDueDate,
                     'notes' => $request->input('notes'),
                 ]);
 

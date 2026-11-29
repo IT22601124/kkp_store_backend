@@ -17,6 +17,7 @@ use App\Models\SalePayment;
 use App\Models\Shop;
 use App\Models\User;
 use App\Services\BranchScope;
+use App\Services\RepAccess;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
@@ -165,7 +166,8 @@ class MobileSaleController extends Controller
     public function getShopCreditSales(Request $request, $shopId)
     {
         try {
-            $sales = Sale::with(['salesItems.item', 'payments'])
+            RepAccess::shop($request->user(), (int) $shopId);
+            $sales = Sale::with(['salesItems.item', 'payments', 'rep:id,name'])
                 ->where('shop_id', $shopId)
                 ->when($request->user()->role === 'DSR_REP', fn ($q) => $q->where('rep_id', $request->user()->id))
                 ->where('due_amount', '>', 0)

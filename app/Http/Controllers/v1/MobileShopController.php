@@ -15,6 +15,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 use App\Services\RepAccess;
+use App\Services\ShopFormatter;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -23,35 +24,18 @@ class MobileShopController extends Controller
     use ApiResponse;
     use FirebaseNotification;
 
+    private const SHOP_EAGER_RELATIONS = [
+        'route:id,branch_id,route_name,assigned_referrer_id',
+        'route.branch:id,name',
+        'unpaidCreditSales:id,shop_id,rep_id,payment_due_date',
+    ];
+
     /**
      * Format shop for mobile API response (providing both snake_case and camelCase keys).
      */
     private function formatShop(Shop $shop): array
     {
-        return [
-            'id' => (int)$shop->id,
-            'route_id' => $shop->route_id ? (int)$shop->route_id : 1,
-            'routeId' => $shop->route_id ? (int)$shop->route_id : 1,
-            'shop_code' => $shop->shop_code,
-            'shopCode' => $shop->shop_code,
-            'shop_name' => $shop->shop_name,
-            'shopName' => $shop->shop_name,
-            'owner_name' => $shop->owner_name ?? '',
-            'ownerName' => $shop->owner_name ?? '',
-            'phone' => $shop->phone ?? '',
-            'address' => $shop->address ?? '',
-            'latitude' => $shop->latitude !== null ? (float)$shop->latitude : null,
-            'longitude' => $shop->longitude !== null ? (float)$shop->longitude : null,
-            'credit_limit' => (float)$shop->credit_limit,
-            'creditLimit' => (float)$shop->credit_limit,
-            'current_credit_balance' => (float)$shop->current_credit_balance,
-            'currentCreditBalance' => (float)$shop->current_credit_balance,
-            'status' => strtoupper($shop->status ?? 'GOOD'),
-            'created_by' => $shop->created_by ? (int)$shop->created_by : null,
-            'createdBy' => $shop->created_by ? (int)$shop->created_by : null,
-            'created_at' => $shop->created_at,
-            'updated_at' => $shop->updated_at
-        ];
+        return ShopFormatter::format($shop);
     }
 
     /**
@@ -60,7 +44,9 @@ class MobileShopController extends Controller
     public function index(Request $request)
     {
         try {
-            $query = RepAccess::shops(Shop::query(), $request->user())->orderBy('id', 'desc');
+            $query = RepAccess::shops(Shop::query(), $request->user())
+                ->with(self::SHOP_EAGER_RELATIONS)
+                ->orderBy('id', 'desc');
 
             if ($request->has('route_id') || $request->has('routeId')) {
                 $routeId = $request->input('route_id') ?? $request->input('routeId');
@@ -708,14 +694,50 @@ class MobileShopController extends Controller
     }
 
     /**
-     * Get shops with outstanding credit balance for mobile application.
+     * Get shops with outstanding credit balance for mobile and web portals.
      */
     public function getCreditShops(Request $request)
     {
         try {
-            $shops = RepAccess::shops(Shop::query(), $request->user())->where('current_credit_balance', '>', 0)
-                ->orderBy('current_credit_balance', 'desc')
-                ->get();
+            $query = RepAccess::shops(Shop::query(), $request->user())
+                ->with(self::SHOP_EAGER_RELATIONS)
+                ->where('current_credit_balance', '>', 0);
+
+            $branchId = $request->input('branch_id') ?? $request->input('branchId');
+            if ($branchId !== null && $branchId !== '' && strtoupper((string) $branchId) !== 'ALL') {
+                $query->whereHas('route', fn ($r) => $r->where('branch_id', (int) $branchId));
+            }
+
+            $routeId = $request->input('route_id') ?? $request->input('routeId');
+            if ($routeId !== null && $routeId !== '' && strtoupper((string) $routeId) !== 'ALL') {
+                $query->where('route_id', (int) $routeId);
+            }
+
+            $repId = $request->input('rep_id') ?? $request->input('repId');
+            if ($repId !== null && $repId !== '' && strtoupper((string) $repId) !== 'ALL') {
+                $repIdInt = (int) $repId;
+                $assignedRouteId = User::find($repIdInt)?->dsrProfile?->assigned_route_id;
+                $query->where(function ($q) use ($repIdInt, $assignedRouteId) {
+                    $q->whereHas('unpaidCreditSales', fn ($s) => $s->where('rep_id', $repIdInt))
+                        ->orWhereHas('route', fn ($r) => $r->where('assigned_referrer_id', $repIdInt))
+                        ->orWhere('created_by', $repIdInt);
+                    if ($assignedRouteId) {
+                        $q->orWhere('route_id', $assignedRouteId);
+                    }
+                });
+            }
+
+            if ($request->filled('search')) {
+                $search = $request->input('search');
+                $query->where(function ($q) use ($search) {
+                    $q->where('shop_name', 'like', "%{$search}%")
+                        ->orWhere('shop_code', 'like', "%{$search}%")
+                        ->orWhere('owner_name', 'like', "%{$search}%")
+                        ->orWhere('phone', 'like', "%{$search}%");
+                });
+            }
+
+            $shops = $query->orderBy('current_credit_balance', 'desc')->get();
 
             $formatted = $shops->map(fn($s) => $this->formatShop($s));
 

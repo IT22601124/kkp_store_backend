@@ -250,4 +250,24 @@ class MobileIntegrationTest extends TestCase
         $this->assertEquals('CANCELLED', Sale::find($id)->status);
         $this->putJson('/api/sales/'.$id, ['status' => 'COMPLETED'])->assertUnprocessable();
     }
+
+    public function test_credit_sale_stores_and_returns_payment_due_date(): void
+    {
+        $data = $this->fixture();
+        $dueDate = now()->addDays(14)->format('Y-m-d');
+
+        $response = $this->postJson('/api/v1/sales', $this->payload($data, [
+            'payment_type' => 'CREDIT',
+            'paid_amount' => 0,
+            'payment_due_date' => $dueDate,
+        ]))->assertCreated()
+            ->assertJsonPath('data.payment_due_date', $dueDate);
+
+        $saleId = $response->json('data.id');
+        $this->assertEquals($dueDate, Sale::findOrFail($saleId)->payment_due_date?->format('Y-m-d'));
+
+        $this->getJson('/api/v1/mobile/shops/'.$data['shop']->id.'/credit-sales')
+            ->assertOk()
+            ->assertJsonPath('data.0.payment_due_date', $dueDate);
+    }
 }

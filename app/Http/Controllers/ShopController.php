@@ -7,6 +7,7 @@ use App\Models\Route;
 use App\Models\ShopGpsLocation;
 use Illuminate\Http\Request;
 use App\Services\RepAccess;
+use App\Services\ShopFormatter;
 use App\Models\Sale;
 use App\Models\SalePayment;
 use Illuminate\Support\Facades\DB;
@@ -17,30 +18,7 @@ class ShopController extends Controller
 {
     private function formatShop(Shop $shop): array
     {
-        return [
-            'id' => (int)$shop->id,
-            'route_id' => $shop->route_id ? (int)$shop->route_id : 1,
-            'routeId' => $shop->route_id ? (int)$shop->route_id : 1,
-            'shop_code' => $shop->shop_code,
-            'shopCode' => $shop->shop_code,
-            'shop_name' => $shop->shop_name,
-            'shopName' => $shop->shop_name,
-            'owner_name' => $shop->owner_name ?? '',
-            'ownerName' => $shop->owner_name ?? '',
-            'phone' => $shop->phone ?? '',
-            'address' => $shop->address ?? '',
-            'latitude' => $shop->latitude !== null ? (float)$shop->latitude : null,
-            'longitude' => $shop->longitude !== null ? (float)$shop->longitude : null,
-            'credit_limit' => (float)$shop->credit_limit,
-            'creditLimit' => (float)$shop->credit_limit,
-            'current_credit_balance' => (float)$shop->current_credit_balance,
-            'currentCreditBalance' => (float)$shop->current_credit_balance,
-            'status' => strtoupper($shop->status ?? 'GOOD'),
-            'created_by' => $shop->created_by ? (int)$shop->created_by : null,
-            'createdBy' => $shop->created_by ? (int)$shop->created_by : null,
-            'created_at' => $shop->created_at,
-            'updated_at' => $shop->updated_at
-        ];
+        return ShopFormatter::format($shop);
     }
 
     public function index(Request $request)

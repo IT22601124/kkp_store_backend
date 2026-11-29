@@ -845,4 +845,63 @@ class WebWorkflowTest extends TestCase
             ->assertOk()->assertJsonPath('data.status', 'INACTIVE');
     }
 
+    public function test_credit_shops_endpoint_filters_by_branch_route_and_rep_and_supports_settlement(): void
+    {
+        $data = $this->fixture();
+        $branchA = $data['branch'];
+        $routeA = $data['route'];
+        $repA = $data['rep'];
+
+        $branchB = Branch::create(['name' => 'Galle Branch', 'code' => 'GAL']);
+        $routeB = Route::create(['branch_id' => $branchB->id, 'route_name' => 'Galle Coastal', 'route_code' => 'GC-1']);
+        $repB = User::factory()->create(['role' => 'DSR_REP', 'name' => 'Rep Galle']);
+        DsrProfile::create([
+            'user_id' => $repB->id,
+            'rep_code' => 'REPG',
+            'branch_id' => $branchB->id,
+            'assigned_route_id' => $routeB->id,
+            'dsr_status' => 'ACTIVE',
+        ]);
+
+        $shopZero = Shop::create(['route_id' => $routeA->id, 'shop_code' => 'SZ', 'shop_name' => 'Paid Shop', 'current_credit_balance' => 0]);
+        $shopA = Shop::create(['route_id' => $routeA->id, 'shop_code' => 'SA', 'shop_name' => 'Branch A Credit Shop', 'current_credit_balance' => 500, 'created_by' => $repA->id]);
+        $shopB = Shop::create(['route_id' => $routeB->id, 'shop_code' => 'SB', 'shop_name' => 'Branch B Credit Shop', 'current_credit_balance' => 900, 'created_by' => $repB->id]);
+
+        Sale::create(['sale_code' => 'CRD-A', 'shop_id' => $shopA->id, 'rep_id' => $repA->id, 'sale_date' => now(), 'payment_due_date' => '2026-12-05', 'total_amount' => 500, 'due_amount' => 500, 'payment_type' => 'CREDIT', 'status' => 'COMPLETED']);
+        Sale::create(['sale_code' => 'CRD-B', 'shop_id' => $shopB->id, 'rep_id' => $repB->id, 'sale_date' => now(), 'payment_due_date' => '2026-12-08', 'total_amount' => 900, 'due_amount' => 900, 'payment_type' => 'CREDIT', 'status' => 'COMPLETED']);
+
+        $this->getJson('/api/v1/shops/credit')
+            ->assertOk()
+            ->assertJsonCount(2, 'data')
+            ->assertJsonPath('data.0.id', $shopB->id)
+            ->assertJsonPath('data.0.branch_id', $branchB->id)
+            ->assertJsonPath('data.0.rep_id', $repB->id)
+            ->assertJsonPath('data.0.due_date', '2026-12-08');
+
+        $this->getJson('/api/v1/shops/credit?branch_id='.$branchA->id)->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $shopA->id);
+        $this->getJson('/api/v1/shops/credit?route_id='.$routeB->id)->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $shopB->id);
+        $this->getJson('/api/v1/shops/credit?rep_id='.$repA->id)->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $shopA->id);
+
+        $this->getJson('/api/v1/shops/'.$shopA->id.'/credit-sales')
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.sale_code', 'CRD-A');
+
+        // Settle full balance of Shop A
+        $this->postJson('/api/shops/'.$shopA->id.'/settle-credit', ['amount' => 500])
+            ->assertOk()
+            ->assertJsonPath('data.current_credit_balance', 0);
+
+        $this->getJson('/api/v1/shops/credit')
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $shopB->id);
+
+        // Branch Admin for Branch B cannot inspect Shop A credit sales
+        $branchAdminB = User::factory()->create(['role' => 'BRANCH_ADMIN', 'branch_id' => $branchB->id, 'status' => 'ACTIVE']);
+        Sanctum::actingAs($branchAdminB);
+        $this->getJson('/api/v1/shops/'.$shopA->id.'/credit-sales')->assertNotFound();
+        $this->getJson('/api/v1/shops/credit')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $shopB->id);
+    }
+
 }
