@@ -440,4 +440,57 @@ class BankTransferSlipTest extends TestCase
         $this->assertEquals('SALE-SLIP-YES', $sales[0]['sale_code']);
         $this->assertNotNull($sales[0]['payments'][0]['slip_url']);
     }
+
+    public function test_mobile_rep_can_upload_slip_and_link_or_send_base64_to_public_storage(): void
+    {
+        $data = $this->createTestData();
+        Sanctum::actingAs($data['rep']);
+
+        // 1. Multipart upload to mobile/upload-bank-slip, then pass returned slip_path into POST /api/v1/sales
+        $slipFile = UploadedFile::fake()->image('mobile_clip.jpg', 200, 200);
+        $uploadResp = $this->post('/api/v1/mobile/upload-bank-slip', [
+            'bank_slip' => $slipFile,
+        ])->assertStatus(201);
+
+        $storedPath = $uploadResp->json('data.slip_path');
+        $this->assertStringStartsWith('bank_slips/', $storedPath);
+        Storage::disk('public')->assertExists($storedPath);
+
+        $saleResp = $this->postJson('/api/v1/sales', [
+            'shop_id' => $data['shop']->id,
+            'payment_type' => 'ONLINE',
+            'bank_account_id' => $data['bankAccount']->id,
+            'reference_number' => 'MOB-MULTIPART-01',
+            'bank_slip' => $storedPath,
+            'paid_amount' => 350.00,
+            'items' => [
+                ['item_id' => $data['item']->id, 'quantity' => 1, 'unit_price' => 350.00],
+            ],
+        ])->assertStatus(201);
+
+        $salePayment = SalePayment::findOrFail($saleResp->json('data.payments.0.id'));
+        $this->assertEquals($storedPath, $salePayment->slip_image);
+        Storage::disk('public')->assertExists($salePayment->slip_image);
+
+        // 2. Base64 data URI directly in POST /api/v1/sales also saves a real file to public storage
+        $pngBytes = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==');
+        $dataUri = 'data:image/png;base64,' . base64_encode($pngBytes);
+
+        $base64Resp = $this->postJson('/api/v1/sales', [
+            'shop_id' => $data['shop']->id,
+            'payment_type' => 'ONLINE',
+            'bank_account_id' => $data['bankAccount']->id,
+            'reference_number' => 'MOB-B64-02',
+            'bank_slip' => $dataUri,
+            'paid_amount' => 350.00,
+            'items' => [
+                ['item_id' => $data['item']->id, 'quantity' => 1, 'unit_price' => 350.00],
+            ],
+        ])->assertStatus(201);
+
+        $b64Payment = SalePayment::findOrFail($base64Resp->json('data.payments.0.id'));
+        $this->assertStringStartsWith('bank_slips/', $b64Payment->slip_image);
+        $this->assertStringEndsWith('.png', $b64Payment->slip_image);
+        Storage::disk('public')->assertExists($b64Payment->slip_image);
+    }
 }

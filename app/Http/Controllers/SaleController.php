@@ -24,76 +24,88 @@ class SaleController extends Controller
 {
     use ApiResponse;
 
+    protected function saveBase64Slip(string $input): ?string
+    {
+        $input = trim($input);
+        if ($input === '') {
+            return null;
+        }
+
+        if (preg_match('/^data:image\/([a-zA-Z0-9.+-]+);base64,/i', $input, $type)) {
+            $raw = preg_replace('/\s+/', '', substr($input, strpos($input, ',') + 1));
+            $decoded = base64_decode($raw, true);
+            if ($decoded !== false && strlen($decoded) > 0) {
+                $rawExt = strtolower($type[1]);
+                $ext = match ($rawExt) {
+                    'jpeg', 'jpg', 'pjpeg' => 'jpg',
+                    'png', 'x-png' => 'png',
+                    'webp' => 'webp',
+                    default => 'jpg',
+                };
+                Storage::disk('public')->makeDirectory('bank_slips');
+                $path = 'bank_slips/' . uniqid('slip_', true) . '.' . $ext;
+                if (!Storage::disk('public')->put($path, $decoded)) {
+                    throw new \RuntimeException('Failed to store bank slip image in public storage.');
+                }
+                return $path;
+            }
+            return null;
+        }
+
+        if (strlen($input) > 200) {
+            $cleaned = preg_replace('/\s+/', '', $input);
+            $decoded = base64_decode($cleaned, true);
+            if ($decoded !== false && strlen($decoded) > 0) {
+                Storage::disk('public')->makeDirectory('bank_slips');
+                $path = 'bank_slips/' . uniqid('slip_', true) . '.jpg';
+                if (!Storage::disk('public')->put($path, $decoded)) {
+                    throw new \RuntimeException('Failed to store bank slip image in public storage.');
+                }
+                return $path;
+            }
+        }
+
+        return $input;
+    }
+
     /**
      * Resolve slip image path from file upload, base64 data, or pre-uploaded path.
      */
     protected function resolveSlipPath(Request $request, ?array $paymentItem = null): ?string
     {
-        // 1. Check payment-specific file
-        if ($paymentItem && !empty($paymentItem['slip_file'])) {
-            $file = $paymentItem['slip_file'];
-            if ($file instanceof \Illuminate\Http\UploadedFile && $file->isValid()) {
-                return $file->store('bank_slips', 'public');
+        if ($paymentItem !== null) {
+            if (!empty($paymentItem['slip_file'])) {
+                $file = $paymentItem['slip_file'];
+                if ($file instanceof \Illuminate\Http\UploadedFile && $file->isValid()) {
+                    Storage::disk('public')->makeDirectory('bank_slips');
+                    return $file->store('bank_slips', 'public');
+                }
             }
+
+            $pSlip = $paymentItem['slip_image'] ?? $paymentItem['bank_slip'] ?? $paymentItem['slip'] ?? null;
+            if (is_string($pSlip) && trim($pSlip) !== '') {
+                return $this->saveBase64Slip($pSlip);
+            }
+
+            return null;
         }
 
-        // 2. Check top-level files across common field names
         $file = $request->file('bank_slip')
             ?? $request->file('slip_image')
             ?? $request->file('slip')
             ?? $request->file('image');
 
         if ($file && $file->isValid()) {
+            Storage::disk('public')->makeDirectory('bank_slips');
             return $file->store('bank_slips', 'public');
         }
 
-        // 3. Check payment-specific string (base64 or path)
-        if ($paymentItem) {
-            $pSlip = $paymentItem['slip_image'] ?? $paymentItem['bank_slip'] ?? $paymentItem['slip'] ?? null;
-            if (is_string($pSlip) && trim($pSlip) !== '') {
-                $pSlip = trim($pSlip);
-                if (preg_match('/^data:image\/(\w+);base64,/', $pSlip, $type)) {
-                    $raw = substr($pSlip, strpos($pSlip, ',') + 1);
-                    $decoded = base64_decode($raw);
-                    if ($decoded !== false) {
-                        $ext = strtolower($type[1]) === 'jpeg' ? 'jpg' : strtolower($type[1]);
-                        $path = 'bank_slips/' . uniqid('slip_', true) . '.' . $ext;
-                        Storage::disk('public')->put($path, $decoded);
-                        return $path;
-                    }
-                } elseif (strlen($pSlip) > 200 && base64_decode($pSlip, true)) {
-                    $decoded = base64_decode($pSlip);
-                    $path = 'bank_slips/' . uniqid('slip_', true) . '.jpg';
-                    Storage::disk('public')->put($path, $decoded);
-                    return $path;
-                }
-                return $pSlip;
-            }
-        }
-
-        // 4. Check top-level string input
         $input = $request->input('bank_slip')
             ?? $request->input('slip_image')
             ?? $request->input('slip');
 
         if (is_string($input) && trim($input) !== '') {
-            $input = trim($input);
-            if (preg_match('/^data:image\/(\w+);base64,/', $input, $type)) {
-                $raw = substr($input, strpos($input, ',') + 1);
-                $decoded = base64_decode($raw);
-                if ($decoded !== false) {
-                    $ext = strtolower($type[1]) === 'jpeg' ? 'jpg' : strtolower($type[1]);
-                    $path = 'bank_slips/' . uniqid('slip_', true) . '.' . $ext;
-                    Storage::disk('public')->put($path, $decoded);
-                    return $path;
-                }
-            } elseif (strlen($input) > 200 && base64_decode($input, true)) {
-                $decoded = base64_decode($input);
-                $path = 'bank_slips/' . uniqid('slip_', true) . '.jpg';
-                Storage::disk('public')->put($path, $decoded);
-                return $path;
-            }
-            return $input;
+            return $this->saveBase64Slip($input);
         }
 
         return null;
@@ -320,7 +332,8 @@ class SaleController extends Controller
                         $pRef = $p['reference_number'] ?? $request->input('reference_number') ?? null;
                         $pDate = $p['payment_date'] ?? $request->input('sale_date') ?? now();
                         $pNotes = $p['notes'] ?? null;
-                        $pSlip = $this->resolveSlipPath($request, $p) ?? $globalSlipPath;
+                        $isBankType = in_array($pType, ['ONLINE', 'BANK_TRANSFER', 'TRANSFER', 'CARD'], true) || !empty($pBankId);
+                        $pSlip = $this->resolveSlipPath($request, $p) ?? ($isBankType ? $globalSlipPath : null);
 
                         if ($pType !== 'CREDIT') {
                             $paidAmount += $pAmount;
@@ -369,6 +382,21 @@ class SaleController extends Controller
                 if ($paidAmount > $totalAmount || ($paymentType === 'CREDIT' && $paidAmount > 0) || ($paymentType === 'SPLIT' && !$hasPaymentsArray)) {
                     throw ValidationException::withMessages(['payments' => 'Invalid payment total or payment type.']);
                 }
+
+                $saleBranchId = (int) ($request->input('branch_id') ?? 0);
+                foreach ($paymentRecords as $pRecord) {
+                    if ($pRecord['payment_type'] === 'CREDIT' || empty($pRecord['bank_account_id'])) {
+                        continue;
+                    }
+                    $account = BankAccount::find($pRecord['bank_account_id']);
+                    if (!$account || !$account->is_active) {
+                        throw ValidationException::withMessages(['bank_account_id' => 'Select an active bank account.']);
+                    }
+                    if ($account->branch_id !== null && $saleBranchId > 0 && (int) $account->branch_id !== $saleBranchId) {
+                        throw ValidationException::withMessages(['bank_account_id' => 'Select a bank account assigned to the selected branch.']);
+                    }
+                }
+
                 $dueAmount = round($totalAmount - $paidAmount, 2);
                 $saleCode = 'SALE-' . now()->format('Ymd') . '-' . strtoupper(bin2hex(random_bytes(8)));
 

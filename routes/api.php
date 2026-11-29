@@ -47,11 +47,11 @@ Route::get('/login', function() { return response()->json(['success' => false, '
 Route::post('/v1/mobile/rep/login', [MobileRepAuthController::class, 'login']);
 Route::post('/v1/rep/login', [MobileRepAuthController::class, 'login']);
 Route::get('/v1/mobile/rep/health', [MobileRepAuthController::class, 'checkHealth']);
-Route::get('/v1/mobile/bank-accounts/active', [BankAccountController::class, 'getActiveAccounts']);
 Route::get('/v1/bank-accounts/active', [BankAccountController::class, 'getActiveAccounts']);
 
 // Authenticated Routes
 Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveApiUser::class])->group(function () {
+    Route::get('/v1/mobile/bank-accounts/active', [BankAccountController::class, 'getActiveAccounts']);
     Route::post('/logout', [AuthController::class, 'logout']);
     Route::get('/notification-broadcasts', [NotificationBroadcastController::class, 'index']);
     Route::post('/notification-broadcasts', [NotificationBroadcastController::class, 'store'])->middleware('throttle:6,1');

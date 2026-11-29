@@ -76,10 +76,19 @@ class BankAccountController extends Controller
     public function getActiveAccounts(Request $request)
     {
         try {
+            $user = $request->user() ?? $request->user('sanctum');
             $query = BankAccount::with('branch:id,name,code')
                 ->where('is_active', true);
 
-            if (($scopedBranchId = BranchScope::branchId($request->user())) !== null) {
+            $scopedBranchId = BranchScope::branchId($user);
+            if ($scopedBranchId === null && $user && $user->role === 'DSR_REP') {
+                $repBranchId = $user->dsrProfile?->branch_id ?? $user->branch_id;
+                if ($repBranchId !== null) {
+                    $scopedBranchId = (int) $repBranchId;
+                }
+            }
+
+            if ($scopedBranchId !== null) {
                 $query->where('branch_id', $scopedBranchId);
             } elseif ($request->filled('branch_id')) {
                 $branchFilter = (string) $request->query('branch_id');

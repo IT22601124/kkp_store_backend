@@ -36,6 +36,7 @@ class ActiveApiUser
                 'StockController' => ['fetchStockByBranch'],
                 'RouteController' => ['index'],
                 'TargetController' => ['mobileCurrent'],
+                'BankAccountController' => ['getActiveAccounts'],
                 'BankTransferController' => ['uploadSlip', 'attachSlipToSale', 'attachSlipToPayment'],
                 'v1\\MobileNotificationController' => ['index', 'markRead', 'markAllRead'],
             ];

@@ -30,6 +30,7 @@ class BankTransferController extends Controller
             ?? $request->file($field);
 
         if ($file && $file->isValid()) {
+            Storage::disk('public')->makeDirectory('bank_slips');
             return $file->store('bank_slips', 'public');
         }
 
@@ -43,21 +44,33 @@ class BankTransferController extends Controller
             $input = trim($input);
 
             // Data URI scheme (e.g. data:image/png;base64,...)
-            if (preg_match('/^data:image\/(\w+);base64,/', $input, $type)) {
-                $rawBase64 = substr($input, strpos($input, ',') + 1);
-                $ext = strtolower($type[1]);
-                $ext = $ext === 'jpeg' ? 'jpg' : $ext;
-                $decoded = base64_decode($rawBase64);
-                if ($decoded !== false) {
+            if (preg_match('/^data:image\/([a-zA-Z0-9.+-]+);base64,/i', $input, $type)) {
+                $rawBase64 = preg_replace('/\s+/', '', substr($input, strpos($input, ',') + 1));
+                $rawExt = strtolower($type[1]);
+                $ext = match ($rawExt) {
+                    'jpeg', 'jpg', 'pjpeg' => 'jpg',
+                    'png', 'x-png' => 'png',
+                    'webp' => 'webp',
+                    default => 'jpg',
+                };
+                $decoded = base64_decode($rawBase64, true);
+                if ($decoded !== false && strlen($decoded) > 0) {
+                    Storage::disk('public')->makeDirectory('bank_slips');
                     $path = 'bank_slips/' . uniqid('slip_', true) . '.' . $ext;
-                    Storage::disk('public')->put($path, $decoded);
+                    if (!Storage::disk('public')->put($path, $decoded)) {
+                        throw new \RuntimeException('Failed to store bank slip image in public storage.');
+                    }
                     return $path;
                 }
-            } elseif (strlen($input) > 200 && base64_decode($input, true)) {
-                $decoded = base64_decode($input);
-                if ($decoded !== false) {
+            } elseif (strlen($input) > 200) {
+                $cleaned = preg_replace('/\s+/', '', $input);
+                $decoded = base64_decode($cleaned, true);
+                if ($decoded !== false && strlen($decoded) > 0) {
+                    Storage::disk('public')->makeDirectory('bank_slips');
                     $path = 'bank_slips/' . uniqid('slip_', true) . '.jpg';
-                    Storage::disk('public')->put($path, $decoded);
+                    if (!Storage::disk('public')->put($path, $decoded)) {
+                        throw new \RuntimeException('Failed to store bank slip image in public storage.');
+                    }
                     return $path;
                 }
             }
@@ -94,13 +107,17 @@ class BankTransferController extends Controller
             }
 
             $validated = $request->validate([
-                'bank_slip'  => 'nullable|file|mimes:jpeg,jpg,png,webp,pdf|max:10240',
-                'slip_image' => 'nullable|file|mimes:jpeg,jpg,png,webp,pdf|max:10240',
-                'slip'       => 'nullable|file|mimes:jpeg,jpg,png,webp,pdf|max:10240',
-                'image'      => 'nullable|file|mimes:jpeg,jpg,png,webp,pdf|max:10240',
+                'bank_slip'  => 'nullable|file|mimes:jpeg,jpg,png,webp,heic,heif,pdf|max:10240',
+                'slip_image' => 'nullable|file|mimes:jpeg,jpg,png,webp,heic,heif,pdf|max:10240',
+                'slip'       => 'nullable|file|mimes:jpeg,jpg,png,webp,heic,heif,pdf|max:10240',
+                'image'      => 'nullable|file|mimes:jpeg,jpg,png,webp,heic,heif,pdf|max:10240',
             ]);
 
+            Storage::disk('public')->makeDirectory('bank_slips');
             $path = $file->store('bank_slips', 'public');
+            if (!$path || !Storage::disk('public')->exists($path)) {
+                return $this->errorResponse('Failed to save bank slip to storage', 500);
+            }
 
             return $this->successResponse([
                 'slip_path'     => $path,

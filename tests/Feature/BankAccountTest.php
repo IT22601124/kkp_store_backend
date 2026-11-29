@@ -250,4 +250,72 @@ class BankAccountTest extends TestCase
         $commBank->refresh();
         $this->assertEquals($initialBalance + 1000.00, (float) $commBank->current_balance);
     }
+
+    public function test_mobile_rep_only_sees_and_can_use_assigned_branch_bank_accounts(): void
+    {
+        $branchA = \App\Models\Branch::create(['name' => 'Colombo Branch', 'code' => 'BR-A']);
+        $branchB = \App\Models\Branch::create(['name' => 'Kandy Branch', 'code' => 'BR-B']);
+
+        $bankA = BankAccount::create([
+            'branch_id' => $branchA->id,
+            'bank_name' => 'Colombo Bank',
+            'account_name' => 'Colombo Account',
+            'account_number' => 'COL-001',
+            'currency' => 'LKR',
+            'is_active' => true,
+            'is_default' => true,
+            'current_balance' => 500,
+        ]);
+        $bankB = BankAccount::create([
+            'branch_id' => $branchB->id,
+            'bank_name' => 'Kandy Bank',
+            'account_name' => 'Kandy Account',
+            'account_number' => 'KDY-001',
+            'currency' => 'LKR',
+            'is_active' => true,
+            'current_balance' => 500,
+        ]);
+
+        $category = Category::create(['name' => 'Reloads', 'code' => 'RLD']);
+        $item = Item::create([
+            'name' => 'Reload Card',
+            'code' => 'RLD-100',
+            'category_id' => $category->id,
+            'purchase_price' => 80.00,
+            'selling_price' => 100.00,
+            'status' => 'ACTIVE',
+        ]);
+
+        $rep = User::factory()->create(['role' => 'DSR_REP']);
+        $this->seedIssuedStock($rep, $item, $branchA);
+        Sanctum::actingAs($rep);
+
+        // Even if another branch_id is passed, rep only gets their own assigned branch's bank accounts.
+        $this->getJson('/api/v1/mobile/bank-accounts/active?branch_id=' . $branchB->id)
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $bankA->id);
+
+        // Using another branch's bank account in a sale is rejected.
+        $this->postJson('/api/v1/sales', [
+            'payment_type' => 'ONLINE',
+            'bank_account_id' => $bankB->id,
+            'paid_amount' => 100.00,
+            'items' => [
+                ['item_id' => $item->id, 'quantity' => 1, 'unit_price' => 100.00],
+            ],
+        ])->assertStatus(422)
+            ->assertJsonValidationErrors('bank_account_id');
+
+        // Using their own branch's bank account succeeds.
+        $this->postJson('/api/v1/sales', [
+            'payment_type' => 'ONLINE',
+            'bank_account_id' => $bankA->id,
+            'paid_amount' => 100.00,
+            'items' => [
+                ['item_id' => $item->id, 'quantity' => 1, 'unit_price' => 100.00],
+            ],
+        ])->assertStatus(201)
+            ->assertJsonPath('data.payments.0.bank_account_id', $bankA->id);
+    }
 }
