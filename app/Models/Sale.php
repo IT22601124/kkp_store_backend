@@ -13,6 +13,7 @@ class Sale extends Model
 
     protected $fillable = [
         'sale_code',
+        'request_key',
         'rep_id',
         'user_id',
         'shop_id',
@@ -29,6 +30,10 @@ class Sale extends Model
         'due_amount',
         'payment_due_date',
         'notes',
+    ];
+
+    protected $hidden = [
+        'request_key',
     ];
 
     protected $casts = [

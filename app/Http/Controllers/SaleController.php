@@ -215,6 +215,7 @@ class SaleController extends Controller
     public function store(Request $request)
     {
         $validator = Validator::make($request->all(), [
+            'request_key' => 'nullable|uuid',
             'rep_id' => 'nullable|integer|exists:users,id',
             'user_id' => 'nullable|integer|exists:users,id',
             'shop_id' => 'nullable|integer|exists:shops,id',
@@ -286,6 +287,20 @@ class SaleController extends Controller
             $globalSlipPath = $this->resolveSlipPath($request);
 
             $sale = DB::transaction(function () use ($request, $repId, $userId, $globalSlipPath) {
+                $requestKey = $request->input('request_key');
+                if (is_string($requestKey) && trim($requestKey) !== '') {
+                    $requestKey = trim($requestKey);
+                    $existingSale = Sale::where('request_key', $requestKey)->lockForUpdate()->first();
+                    if ($existingSale) {
+                        if ($repId && (int) $existingSale->rep_id !== (int) $repId) {
+                            throw ValidationException::withMessages(['request_key' => 'This request key belongs to another sale.']);
+                        }
+                        return $existingSale->load(['rep', 'user', 'shop', 'branch', 'salesItems.item', 'payments.bankAccount']);
+                    }
+                } else {
+                    $requestKey = null;
+                }
+
                 $lineDetails = [];
                 $calculatedSubtotal = 0;
 
@@ -408,6 +423,7 @@ class SaleController extends Controller
 
                 $saleRecord = Sale::create([
                     'sale_code' => $saleCode,
+                    'request_key' => $requestKey,
                     'rep_id' => $repId,
                     'user_id' => $userId,
                     'shop_id' => $request->input('shop_id'),

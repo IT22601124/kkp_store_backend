@@ -14,6 +14,7 @@ class SalePayment extends Model
 
     protected $fillable = [
         'sale_id',
+        'request_key',
         'collected_by',
         'bank_account_id',
         'payment_type',

@@ -4,9 +4,12 @@ namespace App\Http\Controllers;
 
 use App\Models\MonthlyTarget;
 use App\Models\Sale;
+use App\Models\SaleItem;
+use App\Models\Shop;
 use App\Models\User;
 use App\Services\BranchScope;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Carbon\Carbon;
 
 class TargetController extends Controller
@@ -31,6 +34,16 @@ class TargetController extends Controller
             $calculatedSales = (float)$salesQuery->sum('total_amount');
             if ($calculatedSales > 0 && $salesAchieved == 0) {
                 $salesAchieved = $calculatedSales;
+            }
+
+            $calculatedUnits = (float) SaleItem::whereHas('sale', function ($q) use ($target, $year, $month) {
+                $q->where('rep_id', $target->referrer_id)
+                    ->where('status', 'COMPLETED')
+                    ->whereYear('sale_date', $year)
+                    ->whereMonth('sale_date', $month);
+            })->sum('quantity');
+            if ($calculatedUnits > 0 && $unitsAchieved == 0) {
+                $unitsAchieved = $calculatedUnits;
             }
         } catch (\Throwable $e) {
             // ignore date parsing issues
@@ -86,21 +99,111 @@ class TargetController extends Controller
         return response()->json(['success' => true, 'data' => $targets->map(fn($t) => $this->formatTarget($t))]);
     }
 
-    /** Return the logged-in DSR's target for the requested month. */
+    /** Return the logged-in DSR's target and live goals progress for the requested month. */
     public function mobileCurrent(Request $request)
     {
         abort_unless($request->user()?->role === 'DSR_REP', 403);
 
+        $user = $request->user();
         $month = $request->query('target_month', now()->format('Y-m'));
         $request->validate(['target_month' => 'nullable|date_format:Y-m']);
         $target = MonthlyTarget::with('referrer')
-            ->where('referrer_id', $request->user()->id)
+            ->where('referrer_id', $user->id)
             ->where('target_month', $month)
             ->first();
 
+        $monthDate = Carbon::createFromFormat('Y-m', $month)->startOfMonth();
+        $daysInMonth = max(1, (int) $monthDate->daysInMonth);
+        $today = now();
+        $isCurrentMonth = $today->format('Y-m') === $month;
+
+        $monthSalesQuery = Sale::where('rep_id', $user->id)
+            ->where('status', 'COMPLETED')
+            ->whereYear('sale_date', $monthDate->year)
+            ->whereMonth('sale_date', $monthDate->month);
+
+        $monthlyLiveRevenue = round((float) (clone $monthSalesQuery)->sum('total_amount'), 2);
+        $monthlyBillsCount = (int) (clone $monthSalesQuery)->count();
+        $monthlyLiveUnits = (float) SaleItem::whereHas('sale', function ($q) use ($user, $monthDate) {
+            $q->where('rep_id', $user->id)
+                ->where('status', 'COMPLETED')
+                ->whereYear('sale_date', $monthDate->year)
+                ->whereMonth('sale_date', $monthDate->month);
+        })->sum('quantity');
+
+        $todaySalesQuery = Sale::where('rep_id', $user->id)
+            ->where('status', 'COMPLETED')
+            ->whereDate('sale_date', $today->format('Y-m-d'));
+
+        $todayAchievedAmount = round((float) (clone $todaySalesQuery)->sum('total_amount'), 2);
+        $todayBillsCount = (int) (clone $todaySalesQuery)->count();
+        $visitedShopsToday = (int) (clone $todaySalesQuery)
+            ->whereNotNull('shop_id')
+            ->distinct('shop_id')
+            ->count('shop_id');
+
+        $assignedRouteId = $user->dsrProfile?->assigned_route_id;
+        $routeShopsCount = $assignedRouteId
+            ? (int) Shop::where('route_id', $assignedRouteId)->count()
+            : 0;
+
+        $categoryBreakdown = DB::table('sales_items')
+            ->join('sales', 'sales.id', '=', 'sales_items.sale_id')
+            ->join('items', 'items.id', '=', 'sales_items.item_id')
+            ->leftJoin('categories', 'categories.id', '=', 'items.category_id')
+            ->where('sales.rep_id', $user->id)
+            ->where('sales.status', 'COMPLETED')
+            ->whereYear('sales.sale_date', $monthDate->year)
+            ->whereMonth('sales.sale_date', $monthDate->month)
+            ->groupBy('items.category_id', 'categories.name')
+            ->selectRaw("COALESCE(categories.name, 'Uncategorized') as category_name, SUM(sales_items.quantity) as units_sold, SUM(sales_items.subtotal) as revenue")
+            ->orderByDesc('revenue')
+            ->get()
+            ->map(fn ($row) => [
+                'category_name' => (string) $row->category_name,
+                'units_sold' => (int) $row->units_sold,
+                'revenue' => round((float) $row->revenue, 2),
+            ])
+            ->values();
+
+        $formattedTarget = $target ? $this->formatTarget($target) : null;
+        $monthlyTargetAmount = $formattedTarget ? (float) $formattedTarget['target_amount'] : 0.0;
+        $monthlyAchievedAmount = $formattedTarget
+            ? max((float) $formattedTarget['achieved_amount'], $monthlyLiveRevenue)
+            : $monthlyLiveRevenue;
+        $monthlyTargetUnits = $formattedTarget ? (float) $formattedTarget['target_units'] : 0.0;
+        $monthlyAchievedUnits = $formattedTarget
+            ? max((float) $formattedTarget['achieved_units'], $monthlyLiveUnits)
+            : $monthlyLiveUnits;
+        $commissionRate = $formattedTarget ? (float) $formattedTarget['commission_rate_percent'] : 0.0;
+        $dailyTargetAmount = $monthlyTargetAmount > 0 ? round($monthlyTargetAmount / $daysInMonth, 2) : 0.0;
+        $weeklyTargetAmount = $monthlyTargetAmount > 0 ? round(($monthlyTargetAmount / $daysInMonth) * 7, 2) : 0.0;
+        $estimatedCommission = round($monthlyAchievedAmount * ($commissionRate / 100), 2);
+
         return response()->json([
             'success' => true,
-            'data' => $target ? $this->formatTarget($target) : null,
+            'data' => $formattedTarget,
+            'goals' => [
+                'target_month' => $month,
+                'has_target' => $formattedTarget !== null,
+                'status' => $formattedTarget['status'] ?? 'UNASSIGNED',
+                'days_in_month' => $daysInMonth,
+                'is_current_month' => $isCurrentMonth,
+                'monthly_target_amount' => $monthlyTargetAmount,
+                'monthly_achieved_amount' => $monthlyAchievedAmount,
+                'daily_target_amount' => $dailyTargetAmount,
+                'weekly_target_amount' => $weeklyTargetAmount,
+                'today_achieved_amount' => $todayAchievedAmount,
+                'today_bills_count' => $todayBillsCount,
+                'monthly_bills_count' => $monthlyBillsCount,
+                'monthly_target_units' => $monthlyTargetUnits,
+                'monthly_achieved_units' => $monthlyAchievedUnits,
+                'route_shops_count' => $routeShopsCount,
+                'visited_shops_today' => $visitedShopsToday,
+                'commission_rate_percent' => $commissionRate,
+                'estimated_commission' => $estimatedCommission,
+                'category_breakdown' => $categoryBreakdown,
+            ],
         ]);
     }
 

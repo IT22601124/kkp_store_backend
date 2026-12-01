@@ -270,4 +270,43 @@ class MobileIntegrationTest extends TestCase
             ->assertOk()
             ->assertJsonPath('data.0.payment_due_date', $dueDate);
     }
+
+    public function test_sale_and_credit_settlement_request_keys_are_idempotent_on_sync_retry(): void
+    {
+        $data = $this->fixture();
+        $saleKey = (string) \Illuminate\Support\Str::uuid();
+
+        $firstSale = $this->postJson('/api/v1/sales', $this->payload($data, [
+            'request_key' => $saleKey,
+            'payment_type' => 'CREDIT',
+            'paid_amount' => 0,
+        ]))->assertCreated();
+
+        // Retrying the exact same sale sync request must not create a duplicate sale or double-deduct stock.
+        $retrySale = $this->postJson('/api/v1/sales', $this->payload($data, [
+            'request_key' => $saleKey,
+            'payment_type' => 'CREDIT',
+            'paid_amount' => 0,
+        ]))->assertCreated();
+
+        $this->assertEquals($firstSale->json('data.id'), $retrySale->json('data.id'));
+        $this->assertDatabaseCount('sales', 1);
+        $this->assertEquals(8, $data['line']->fresh()->quantity);
+        $this->assertEquals(200, $data['shop']->fresh()->current_credit_balance);
+
+        // Credit settlement retry with same request_key must not double-deduct shop credit balance.
+        $settleKey = (string) \Illuminate\Support\Str::uuid();
+        $this->postJson('/api/v1/mobile/shops/'.$data['shop']->id.'/settle-credit', [
+            'amount' => 50,
+            'request_key' => $settleKey,
+        ])->assertOk();
+
+        $this->postJson('/api/v1/mobile/shops/'.$data['shop']->id.'/settle-credit', [
+            'amount' => 50,
+            'request_key' => $settleKey,
+        ])->assertOk();
+
+        $this->assertEquals(150, $data['shop']->fresh()->current_credit_balance);
+        $this->assertDatabaseCount('sale_payments', 1);
+    }
 }

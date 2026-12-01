@@ -593,7 +593,10 @@ class WebWorkflowTest extends TestCase
             ->assertOk()
             ->assertJsonPath('data.referrer_id', $data['rep']->id)
             ->assertJsonPath('data.target_amount', 750000)
-            ->assertJsonPath('data.target_month', '2026-10');
+            ->assertJsonPath('data.target_month', '2026-10')
+            ->assertJsonPath('goals.has_target', true)
+            ->assertJsonPath('goals.monthly_target_amount', 750000)
+            ->assertJsonPath('goals.monthly_target_units', 100);
     }
 
     public function test_bank_accounts_and_treasury_summary_support_branch_assignment(): void
