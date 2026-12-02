@@ -19,6 +19,7 @@ class Branch extends Model
         'code',
         'address',
         'total_warehouse_stock_value',
+        'opening_cash_in_hand',
     ];
 
     /**
@@ -30,6 +31,7 @@ class Branch extends Model
     {
         return [
             'total_warehouse_stock_value' => 'decimal:2',
+            'opening_cash_in_hand' => 'decimal:2',
         ];
     }
 

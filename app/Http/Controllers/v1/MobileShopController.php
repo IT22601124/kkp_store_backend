@@ -28,6 +28,7 @@ class MobileShopController extends Controller
         'route:id,branch_id,route_name,assigned_referrer_id',
         'route.branch:id,name',
         'unpaidCreditSales:id,shop_id,rep_id,payment_due_date',
+        'pendingCreditLimitRequest',
     ];
 
     /**
@@ -117,6 +118,24 @@ class MobileShopController extends Controller
             $route = Route::find($routeId);
             if (!$route || (int) $route->branch_id !== (int) $user->branch_id) {
                 abort(403, 'Use a route belonging to your assigned branch.');
+            }
+        }
+        if ($user->role === 'DSR_REP') {
+            if ($shop === null) {
+                if (array_key_exists('credit_limit', $data) && $data['credit_limit'] !== null && (float) $data['credit_limit'] > 0) {
+                    throw ValidationException::withMessages([
+                        'credit_limit' => 'Sales reps cannot set a credit limit directly. Please submit a credit limit request for admin approval.',
+                    ]);
+                }
+                $data['credit_limit'] = 0;
+            } else {
+                if (array_key_exists('credit_limit', $data) && $data['credit_limit'] !== null
+                    && abs((float) $data['credit_limit'] - (float) $shop->credit_limit) >= 0.005) {
+                    throw ValidationException::withMessages([
+                        'credit_limit' => 'Credit limit cannot be edited directly by sales reps. Please submit a credit limit request for admin approval.',
+                    ]);
+                }
+                unset($data['credit_limit']);
             }
         }
         if (isset($data['current_credit_balance']) && (float) $data['current_credit_balance'] !== (float) ($shop?->current_credit_balance ?? 0)) {

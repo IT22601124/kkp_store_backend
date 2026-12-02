@@ -907,4 +907,182 @@ class WebWorkflowTest extends TestCase
         $this->getJson('/api/v1/shops/credit')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $shopB->id);
     }
 
+    public function test_bank_account_summary_calculates_current_cash_in_hand_per_branch(): void
+    {
+        $data = $this->fixture();
+        $branchA = $data['branch'];
+        $branchB = Branch::create(['name' => 'Branch B', 'code' => 'BRB']);
+        $routeB = Route::create(['branch_id' => $branchB->id, 'route_name' => 'Route B', 'route_code' => 'RTB']);
+        $repB = User::factory()->create(['role' => 'DSR_REP']);
+        DsrProfile::create([
+            'user_id' => $repB->id,
+            'rep_code' => 'REPB',
+            'branch_id' => $branchB->id,
+            'assigned_route_id' => $routeB->id,
+            'dsr_status' => 'ACTIVE',
+        ]);
+        $shopB = Shop::create(['route_id' => $routeB->id, 'shop_code' => 'SB', 'shop_name' => 'Shop B', 'created_by' => $repB->id]);
+
+        $bankA = BankAccount::create([
+            'branch_id' => $branchA->id,
+            'bank_name' => 'Bank A',
+            'account_name' => 'Acct A',
+            'account_number' => 'CA-1',
+            'currency' => 'LKR',
+            'is_active' => true,
+            'current_balance' => 1000,
+        ]);
+
+        // Branch A: +600 cash sale, +150 cash credit collection, -200 cash GRN, -100 safe deposit to bank => 450
+        $saleA = Sale::create([
+            'sale_code' => 'CASH-A',
+            'shop_id' => $data['shop']->id,
+            'rep_id' => $data['rep']->id,
+            'branch_id' => $branchA->id,
+            'sale_date' => now(),
+            'payment_type' => 'CASH',
+            'status' => 'COMPLETED',
+            'total_amount' => 600,
+            'paid_amount' => 600,
+            'due_amount' => 0,
+        ]);
+        SalePayment::create([
+            'sale_id' => $saleA->id,
+            'collected_by' => $data['rep']->id,
+            'payment_type' => 'CASH',
+            'amount' => 600,
+            'payment_date' => now(),
+            'status' => 'CONFIRMED',
+        ]);
+
+        $creditSaleA = Sale::create([
+            'sale_code' => 'CRED-A',
+            'shop_id' => $data['shop']->id,
+            'rep_id' => $data['rep']->id,
+            'branch_id' => $branchA->id,
+            'sale_date' => now()->subDay(),
+            'payment_type' => 'CREDIT',
+            'status' => 'COMPLETED',
+            'total_amount' => 150,
+            'paid_amount' => 0,
+            'due_amount' => 150,
+        ]);
+        $data['shop']->update(['current_credit_balance' => 150]);
+        $this->postJson('/api/shops/'.$data['shop']->id.'/settle-credit', ['amount' => 150])->assertOk();
+
+        $this->postJson('/api/grn', [
+            'branch_id' => $branchA->id,
+            'supplier_invoice_no' => 'CASH-GRN-A',
+            'payment_method' => 'CASH',
+            'items' => [['item_id' => $data['item']->id, 'quantity_received' => 4, 'unit_price' => 50]],
+        ])->assertCreated();
+
+        $this->postJson('/api/v1/bank-deposits', [
+            'bank_account_id' => $bankA->id,
+            'amount' => 100,
+            'slip_reference' => 'SAFE-DEP-1',
+        ])->assertCreated();
+
+        // Branch B: +400 cash sale => 400
+        $saleB = Sale::create([
+            'sale_code' => 'CASH-B',
+            'shop_id' => $shopB->id,
+            'rep_id' => $repB->id,
+            'branch_id' => $branchB->id,
+            'sale_date' => now(),
+            'payment_type' => 'CASH',
+            'status' => 'COMPLETED',
+            'total_amount' => 400,
+            'paid_amount' => 400,
+            'due_amount' => 0,
+        ]);
+        SalePayment::create([
+            'sale_id' => $saleB->id,
+            'collected_by' => $repB->id,
+            'payment_type' => 'CASH',
+            'amount' => 400,
+            'payment_date' => now(),
+            'status' => 'CONFIRMED',
+        ]);
+
+        $this->getJson('/api/v1/bank-accounts-summary')
+            ->assertOk()
+            ->assertJsonPath('data.current_cash_in_hand', 850)
+            ->assertJsonPath('data.current_cash_in_hand_by_branch.'.$branchA->id, 450)
+            ->assertJsonPath('data.current_cash_in_hand_by_branch.'.$branchB->id, 400)
+            ->assertJsonPath('data.branch_summary.0.cash_sales_collected', 600)
+            ->assertJsonPath('data.branch_summary.0.credit_cash_collected', 150)
+            ->assertJsonPath('data.branch_summary.0.grn_cash_payments', 200)
+            ->assertJsonPath('data.branch_summary.0.cash_deposited_to_bank', 100)
+            ->assertJsonPath('data.branch_summary.0.current_cash_in_hand', 450)
+            ->assertJsonPath('data.branch_summary.1.current_cash_in_hand', 400);
+
+        $branchAdminA = User::factory()->create(['role' => 'BRANCH_ADMIN', 'branch_id' => $branchA->id, 'status' => 'ACTIVE']);
+        Sanctum::actingAs($branchAdminA);
+        $this->getJson('/api/v1/bank-accounts-summary')
+            ->assertOk()
+            ->assertJsonPath('data.current_cash_in_hand', 450)
+            ->assertJsonCount(1, 'data.branch_summary');
+    }
+
+    public function test_branch_creation_and_update_persist_opening_cash_in_hand_in_summary(): void
+    {
+        $this->fixture();
+
+        $created = $this->postJson('/api/branches', [
+            'name' => 'Badulla Hub',
+            'code' => 'BDL',
+            'address' => 'Main Road',
+            'opening_cash_in_hand' => 25000.50,
+        ])->assertCreated()
+            ->assertJsonPath('data.opening_cash_in_hand', '25000.50')
+            ->json('data');
+
+        $this->getJson('/api/v1/bank-accounts-summary')
+            ->assertOk()
+            ->assertJsonPath('data.current_cash_in_hand', 25000.5)
+            ->assertJsonPath('data.current_cash_in_hand_by_branch.'.$created['id'], 25000.5)
+            ->assertJsonPath('data.branch_summary.1.opening_cash_in_hand', 25000.5)
+            ->assertJsonPath('data.branch_summary.1.current_cash_in_hand', 25000.5);
+
+        $this->putJson('/api/branches/'.$created['id'], [
+            'opening_cash_in_hand' => 30000,
+        ])->assertOk()->assertJsonPath('data.opening_cash_in_hand', '30000.00');
+
+        $this->getJson('/api/v1/bank-accounts-summary')
+            ->assertOk()
+            ->assertJsonPath('data.current_cash_in_hand_by_branch.'.$created['id'], 30000);
+    }
+
+    public function test_cash_deposit_with_source_branch_id_deducts_that_branch_cash_regardless_of_target_bank_branch(): void
+    {
+        $data = $this->fixture();
+        $branchA = $data['branch'];
+        $branchA->update(['opening_cash_in_hand' => 10000]);
+        $sharedBank = BankAccount::create([
+            'branch_id' => null,
+            'bank_name' => 'Head Office BOC',
+            'account_name' => 'Central Treasury',
+            'account_number' => 'HO-999',
+            'currency' => 'LKR',
+            'is_active' => true,
+            'current_balance' => 1000,
+        ]);
+
+        $this->postJson('/api/v1/bank-deposits', [
+            'branch_id' => $branchA->id,
+            'bank_account_id' => $sharedBank->id,
+            'amount' => 3500,
+            'slip_reference' => 'DEP-HO-1',
+        ])->assertCreated()
+            ->assertJsonPath('data.deposit.branch_id', $branchA->id)
+            ->assertJsonPath('data.updated_balance', 4500);
+
+        $this->getJson('/api/v1/bank-accounts-summary')
+            ->assertOk()
+            ->assertJsonPath('data.current_cash_in_hand_by_branch.'.$branchA->id, 6500)
+            ->assertJsonPath('data.branch_summary.0.cash_deposited_to_bank', 3500)
+            ->assertJsonPath('data.branch_summary.0.current_cash_in_hand', 6500);
+    }
+
 }

@@ -60,4 +60,16 @@ class Shop extends Model
             ->where('status', 'COMPLETED')
             ->where('due_amount', '>', 0);
     }
+
+    public function creditLimitRequests()
+    {
+        return $this->hasMany(ShopCreditLimitRequest::class, 'shop_id');
+    }
+
+    public function pendingCreditLimitRequest()
+    {
+        return $this->hasOne(ShopCreditLimitRequest::class, 'shop_id')
+            ->where('status', 'PENDING')
+            ->orderByDesc('id');
+    }
 }

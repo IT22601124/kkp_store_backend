@@ -57,11 +57,16 @@ class BranchController extends Controller
     {
         BranchScope::requireGlobalAdmin($request->user());
         try {
+            if (!$request->has('opening_cash_in_hand') && $request->has('openingCashInHand')) {
+                $request->merge(['opening_cash_in_hand' => $request->input('openingCashInHand')]);
+            }
             $validated = $request->validate([
                 'name' => 'required|string|max:255',
                 'code' => 'required|string|max:50|unique:branches,code',
                 'address' => 'nullable|string',
+                'opening_cash_in_hand' => 'nullable|numeric|min:0|decimal:0,2',
             ]);
+            $validated['opening_cash_in_hand'] = round((float) ($validated['opening_cash_in_hand'] ?? 0), 2);
 
             $branch = Branch::create($validated);
 
@@ -142,6 +147,10 @@ class BranchController extends Controller
                 );
             }
 
+            if (!$request->has('opening_cash_in_hand') && $request->has('openingCashInHand')) {
+                $request->merge(['opening_cash_in_hand' => $request->input('openingCashInHand')]);
+            }
+
             $validated = $request->validate([
                 'name' => 'sometimes|required|string|max:255',
                 'code' => [
@@ -152,7 +161,11 @@ class BranchController extends Controller
                     Rule::unique('branches', 'code')->ignore($branch->id),
                 ],
                 'address' => 'nullable|string',
+                'opening_cash_in_hand' => 'nullable|numeric|min:0|decimal:0,2',
             ]);
+            if (array_key_exists('opening_cash_in_hand', $validated)) {
+                $validated['opening_cash_in_hand'] = round((float) ($validated['opening_cash_in_hand'] ?? 0), 2);
+            }
 
             $branch->update($validated);
 

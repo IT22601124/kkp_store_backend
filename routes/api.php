@@ -12,6 +12,7 @@ use App\Http\Controllers\ItemController;
 use App\Http\Controllers\RepController;
 use App\Http\Controllers\RouteController;
 use App\Http\Controllers\ShopController;
+use App\Http\Controllers\ShopCreditLimitRequestController;
 use App\Http\Controllers\ShopGpsLocationController;
 use App\Http\Controllers\DsrTripController;
 use App\Http\Controllers\TargetController;
@@ -105,6 +106,18 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveApiUser::class])->
 
     Route::apiResource('shops', ShopController::class);
     Route::post('/shops/{id}/settle-credit', [ShopController::class, 'settleCredit']);
+
+    // Shop Credit Limit Change Request & Admin Approval Routes
+    Route::get('/credit-limit-requests', [ShopCreditLimitRequestController::class, 'index']);
+    Route::get('/v1/credit-limit-requests', [ShopCreditLimitRequestController::class, 'index']);
+    Route::get('/v1/mobile/credit-limit-requests', [ShopCreditLimitRequestController::class, 'index']);
+    Route::post('/shops/{id}/credit-limit-requests', [ShopCreditLimitRequestController::class, 'store']);
+    Route::post('/v1/shops/{id}/credit-limit-requests', [ShopCreditLimitRequestController::class, 'store']);
+    Route::post('/v1/mobile/shops/{id}/credit-limit-requests', [ShopCreditLimitRequestController::class, 'store']);
+    Route::post('/credit-limit-requests/{id}/approve', [ShopCreditLimitRequestController::class, 'approve']);
+    Route::post('/v1/credit-limit-requests/{id}/approve', [ShopCreditLimitRequestController::class, 'approve']);
+    Route::post('/credit-limit-requests/{id}/reject', [ShopCreditLimitRequestController::class, 'reject']);
+    Route::post('/v1/credit-limit-requests/{id}/reject', [ShopCreditLimitRequestController::class, 'reject']);
 
     // GPS Location Routes
     Route::apiResource('gps-locations', ShopGpsLocationController::class);

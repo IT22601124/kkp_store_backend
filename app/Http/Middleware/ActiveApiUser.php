@@ -29,6 +29,7 @@ class ActiveApiUser
                 'v1\\MobileShopController' => ['index', 'show', 'store', 'update', 'destroy', 'getShopsByRoute', 'getTodaySalesWithShops', 'getShopTodaySales', 'getTodayVisitedShops', 'getCreditShops'],
                 'v1\\UserShopController' => ['getShopsByCreatedBy'],
                 'ShopController' => ['index', 'show', 'store', 'update', 'destroy', 'settleCredit'],
+                'ShopCreditLimitRequestController' => ['index', 'store'],
                 'SaleController' => ['index', 'show', 'store'],
                 'v1\\MobileSaleController' => ['index', 'show', 'store', 'getTodaySales', 'getShopCreditSales', 'getDailySettlementSheet', 'getDailySettlementHistory', 'storeDailySettlementSheet'],
                 'StockRequestController' => ['index', 'show', 'store'],

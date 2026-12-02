@@ -5,8 +5,11 @@ namespace App\Http\Controllers;
 use App\Http\Traits\ApiResponse;
 use App\Models\BankAccount;
 use App\Models\Branch;
+use App\Models\DailySettlement;
 use App\Models\DsrBankDeposit;
 use App\Models\DsrTrip;
+use App\Models\Sale;
+use App\Models\SalePayment;
 use App\Services\BranchScope;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -484,18 +487,130 @@ class BankAccountController extends Controller
                 ->mapWithKeys(fn ($row) => [(string) $row->branch_id => round((float) $row->total_amount, 2)]);
 
             $branches = Branch::when($scopedBranchId !== null, fn ($q) => $q->whereKey($scopedBranchId))
-                ->orderBy('id', 'asc')->get(['id', 'name', 'code']);
-            $branchSummary = $branches->map(function ($branch) use ($accounts, $grnCashByBranch) {
+                ->orderBy('id', 'asc')->get(['id', 'name', 'code', 'opening_cash_in_hand']);
+
+            $cashSalesByBranch = [];
+            $creditCashByBranch = [];
+            $saleDatesWithRecords = [];
+
+            $completedSales = Sale::with([
+                'rep.dsrProfile:user_id,branch_id',
+                'shop.route:id,branch_id',
+                'payments' => fn ($q) => $q->where('status', '!=', 'REJECTED')->where('payment_type', 'CASH'),
+            ])->where('status', 'COMPLETED')->get(['id', 'branch_id', 'rep_id', 'shop_id', 'sale_date', 'payment_type', 'paid_amount']);
+
+            foreach ($completedSales as $sale) {
+                $saleBranchId = (int) ($sale->branch_id ?: $sale->rep?->dsrProfile?->branch_id ?: $sale->shop?->route?->branch_id ?: 0);
+                if ($scopedBranchId !== null && $saleBranchId !== $scopedBranchId) {
+                    continue;
+                }
+                $branchKey = (string) ($saleBranchId ?: 'unassigned');
+                if ($sale->rep_id && $sale->sale_date) {
+                    $saleDatesWithRecords[$sale->rep_id . '|' . $sale->sale_date->format('Y-m-d')] = true;
+                }
+                if ($sale->payments->isNotEmpty()) {
+                    $cashSalesByBranch[$branchKey] = ($cashSalesByBranch[$branchKey] ?? 0.0)
+                        + (float) $sale->payments->where('notes', '!=', 'Credit collection')->sum('amount');
+                    $creditCashByBranch[$branchKey] = ($creditCashByBranch[$branchKey] ?? 0.0)
+                        + (float) $sale->payments->where('notes', 'Credit collection')->sum('amount');
+                } elseif (strtoupper((string) $sale->payment_type) === 'CASH' && (float) $sale->paid_amount > 0) {
+                    $cashSalesByBranch[$branchKey] = ($cashSalesByBranch[$branchKey] ?? 0.0) + (float) $sale->paid_amount;
+                }
+            }
+
+            // Include standalone credit collection payments made on older invoices on days without new sales
+            $creditSettlementDates = SalePayment::with('sale:id,rep_id')
+                ->where('status', '!=', 'REJECTED')
+                ->where('payment_type', 'CASH')
+                ->where('notes', 'Credit collection')
+                ->whereNotNull('payment_date')
+                ->get(['id', 'sale_id', 'collected_by', 'payment_date']);
+            foreach ($creditSettlementDates as $cp) {
+                $cpDate = $cp->payment_date->format('Y-m-d');
+                if ($cp->collected_by) {
+                    $saleDatesWithRecords[$cp->collected_by . '|' . $cpDate] = true;
+                }
+                if ($cp->sale?->rep_id) {
+                    $saleDatesWithRecords[$cp->sale->rep_id . '|' . $cpDate] = true;
+                }
+            }
+
+            // Fallback for manual settlement snapshots that have no underlying Sale rows
+            $settlements = DailySettlement::with('rep.dsrProfile:user_id,branch_id')
+                ->get(['id', 'rep_id', 'settlement_date', 'total_cash_collected', 'total_credit_collected']);
+            foreach ($settlements as $settlement) {
+                $dsBranchId = (int) ($settlement->rep?->dsrProfile?->branch_id ?: 0);
+                if ($scopedBranchId !== null && $dsBranchId !== $scopedBranchId) {
+                    continue;
+                }
+                $dateKey = $settlement->rep_id . '|' . $settlement->settlement_date->format('Y-m-d');
+                if (isset($saleDatesWithRecords[$dateKey])) {
+                    continue;
+                }
+                $branchKey = (string) ($dsBranchId ?: 'unassigned');
+                $cashSalesByBranch[$branchKey] = ($cashSalesByBranch[$branchKey] ?? 0.0) + (float) ($settlement->total_cash_collected ?? 0);
+                $creditCashByBranch[$branchKey] = ($creditCashByBranch[$branchKey] ?? 0.0) + (float) ($settlement->total_credit_collected ?? 0);
+            }
+
+            $cashDepositedByBranch = [];
+            $safeDeposits = DsrBankDeposit::with(['bankAccount:id,branch_id', 'rep:id,role'])
+                ->where('status', '!=', 'REJECTED')
+                ->whereNull('daily_settlement_id')
+                ->whereNull('dsr_trip_id')
+                ->get(['id', 'bank_account_id', 'branch_id', 'rep_id', 'amount']);
+            foreach ($safeDeposits as $deposit) {
+                if ($deposit->rep && $deposit->rep->role === 'DSR_REP') {
+                    continue;
+                }
+                $depBranchId = (int) ($deposit->branch_id ?: $deposit->bankAccount?->branch_id ?: 0);
+                if ($scopedBranchId !== null && $depBranchId !== $scopedBranchId) {
+                    continue;
+                }
+                $branchKey = (string) ($depBranchId ?: 'unassigned');
+                $cashDepositedByBranch[$branchKey] = ($cashDepositedByBranch[$branchKey] ?? 0.0) + (float) $deposit->amount;
+            }
+
+            $currentCashByBranch = [];
+            $branchSummary = $branches->map(function ($branch) use (
+                $accounts,
+                $grnCashByBranch,
+                $cashSalesByBranch,
+                $creditCashByBranch,
+                $cashDepositedByBranch,
+                &$currentCashByBranch
+            ) {
                 $branchAccounts = $accounts->where('branch_id', $branch->id);
+                $key = (string) $branch->id;
+                $openingCash = round((float) ($branch->opening_cash_in_hand ?? 0), 2);
+                $cashSales = round((float) ($cashSalesByBranch[$key] ?? 0), 2);
+                $creditCash = round((float) ($creditCashByBranch[$key] ?? 0), 2);
+                $grnCash = round((float) ($grnCashByBranch->get($key) ?? 0), 2);
+                $depositedToBank = round((float) ($cashDepositedByBranch[$key] ?? 0), 2);
+                $cashInHand = round($openingCash + $cashSales + $creditCash - $grnCash - $depositedToBank, 2);
+                $currentCashByBranch[$key] = $cashInHand;
+
                 return [
-                    'branch_id'           => $branch->id,
-                    'branch_name'         => $branch->name,
-                    'branch_code'         => $branch->code,
-                    'bank_accounts_count' => $branchAccounts->count(),
-                    'bank_balance'        => round((float) $branchAccounts->sum('current_balance'), 2),
-                    'grn_cash_payments'   => (float) ($grnCashByBranch->get((string) $branch->id) ?? 0),
+                    'branch_id'              => $branch->id,
+                    'branch_name'            => $branch->name,
+                    'branch_code'            => $branch->code,
+                    'bank_accounts_count'    => $branchAccounts->count(),
+                    'bank_balance'           => round((float) $branchAccounts->sum('current_balance'), 2),
+                    'opening_cash_in_hand'   => $openingCash,
+                    'cash_sales_collected'   => $cashSales,
+                    'credit_cash_collected'  => $creditCash,
+                    'grn_cash_payments'      => $grnCash,
+                    'cash_deposited_to_bank' => $depositedToBank,
+                    'current_cash_in_hand'   => $cashInHand,
                 ];
             })->values();
+
+            $unassignedCashInHand = round(
+                (float) ($cashSalesByBranch['unassigned'] ?? 0)
+                + (float) ($creditCashByBranch['unassigned'] ?? 0)
+                - (float) ($cashDepositedByBranch['unassigned'] ?? 0),
+                2
+            );
+            $totalCashInHand = round(collect($currentCashByBranch)->sum() + $unassignedCashInHand, 2);
 
             $unassignedAccounts = $accounts->whereNull('branch_id');
 
@@ -528,6 +643,9 @@ class BankAccountController extends Controller
                 'total_balance'                  => $totalBalance,
                 'grn_cash_payments'              => (float) $grnCashByBranch->sum(),
                 'grn_cash_payments_by_branch'    => $grnCashByBranch->toArray(),
+                'current_cash_in_hand'           => $totalCashInHand,
+                'current_cash_in_hand_by_branch' => $currentCashByBranch,
+                'unassigned_cash_in_hand'        => $unassignedCashInHand,
                 'unassigned_bank_accounts_count' => $unassignedAccounts->count(),
                 'unassigned_bank_balance'        => round((float) $unassignedAccounts->sum('current_balance'), 2),
                 'branch_summary'                 => $branchSummary,
@@ -550,9 +668,16 @@ class BankAccountController extends Controller
     public function recordDeposit(Request $request)
     {
         try {
+            if (!$request->has('branch_id')) {
+                $aliasBranchId = $request->input('source_branch_id') ?? $request->input('sourceBranchId') ?? $request->input('branchId');
+                if ($aliasBranchId !== null && $aliasBranchId !== '') {
+                    $request->merge(['branch_id' => $aliasBranchId]);
+                }
+            }
             $validated = $request->validate([
                 'request_key' => 'nullable|uuid',
                 'bank_account_id'      => 'required|integer|exists:bank_accounts,id',
+                'branch_id'            => 'nullable|integer|exists:branches,id',
                 'amount'               => 'required|numeric|min:0.01',
                 'deposit_date'         => 'nullable|date',
                 'slip_reference'       => 'nullable|string|max:255',
@@ -584,6 +709,9 @@ class BankAccountController extends Controller
 
             $account = BankAccount::whereKey($validated['bank_account_id'])->lockForUpdate()->firstOrFail();
             BranchScope::ensureBranch($request->user(), $account->branch_id);
+            if (!empty($validated['branch_id'])) {
+                BranchScope::ensureBranch($request->user(), $validated['branch_id']);
+            }
             if (!$account->is_active) {
                 throw ValidationException::withMessages(['bank_account_id' => 'Use an active bank account.']);
             }
@@ -595,14 +723,17 @@ class BankAccountController extends Controller
                         throw ValidationException::withMessages(['request_key' => 'This request key belongs to another deposit.']);
                     }
                     DB::commit();
-                    return $this->successResponse(['deposit' => $existing->load('bankAccount'), 'updated_balance' => (float) $account->current_balance], 'Deposit already recorded', 201);
+                    return $this->successResponse(['deposit' => $existing->load(['bankAccount', 'branch']), 'updated_balance' => (float) $account->current_balance], 'Deposit already recorded', 201);
                 }
             }
             $user = $request->user();
+            $scopedBranchId = BranchScope::branchId($user);
+            $sourceBranchId = $scopedBranchId ?? ($validated['branch_id'] ?? ($account->branch_id ? (int) $account->branch_id : null));
 
             $deposit = DsrBankDeposit::create([
                 'request_key' => $validated['request_key'] ?? null,
                 'bank_account_id'     => $account->id,
+                'branch_id'           => $sourceBranchId,
                 'rep_id'              => $user ? $user->id : null,
                 'dsr_trip_id'         => $validated['dsr_trip_id'] ?? null,
                 'daily_settlement_id' => $validated['daily_settlement_id'] ?? null,
@@ -629,7 +760,7 @@ class BankAccountController extends Controller
             DB::commit();
 
             return $this->successResponse([
-                'deposit'         => $deposit->load('bankAccount'),
+                'deposit'         => $deposit->load(['bankAccount', 'branch']),
                 'updated_balance' => (float) $account->fresh()->current_balance,
             ], 'Deposit recorded successfully into ' . $account->bank_name, 201);
         } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {

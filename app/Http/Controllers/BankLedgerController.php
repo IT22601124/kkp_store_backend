@@ -16,9 +16,10 @@ class BankLedgerController extends Controller
     public function deposits(Request $request)
     {
         $scopedBranchId = BranchScope::branchId($request->user());
-        $rows = DsrBankDeposit::with(['bankAccount', 'rep.dsrProfile'])
+        $rows = DsrBankDeposit::with(['bankAccount', 'branch:id,name,code', 'rep.dsrProfile'])
             ->when($scopedBranchId !== null, fn ($q) => $q->where(function ($sub) use ($scopedBranchId) {
-                $sub->whereHas('bankAccount', fn ($bq) => $bq->where('branch_id', $scopedBranchId))
+                $sub->where('branch_id', $scopedBranchId)
+                    ->orWhereHas('bankAccount', fn ($bq) => $bq->where('branch_id', $scopedBranchId))
                     ->orWhereHas('rep.dsrProfile', fn ($pq) => $pq->where('branch_id', $scopedBranchId));
             }))
             ->latest('id')->get();
@@ -30,7 +31,10 @@ class BankLedgerController extends Controller
         $data = $request->validate(['status' => 'required|in:VERIFIED,REJECTED', 'notes' => 'nullable|string|max:2000']);
         $deposit = DB::transaction(function () use ($request, $id, $data) {
             $deposit = DsrBankDeposit::with(['bankAccount', 'rep.dsrProfile'])->findOrFail($id);
-            BranchScope::ensureBranch($request->user(), $deposit->bankAccount?->branch_id ?? $deposit->rep?->dsrProfile?->branch_id);
+            BranchScope::ensureBranch(
+                $request->user(),
+                $deposit->branch_id ?? $deposit->bankAccount?->branch_id ?? $deposit->rep?->dsrProfile?->branch_id
+            );
             // Serialize with settlement replacement, which also locks this owner first.
             if ($deposit->rep_id) {
                 User::whereKey($deposit->rep_id)->lockForUpdate()->first();

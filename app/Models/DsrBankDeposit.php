@@ -14,6 +14,7 @@ class DsrBankDeposit extends Model
 
     protected $fillable = [
         'bank_account_id',
+        'branch_id',
         'request_key',
         'verified_by',
         'verified_at',
@@ -61,6 +62,11 @@ class DsrBankDeposit extends Model
     public function bankAccount()
     {
         return $this->belongsTo(BankAccount::class, 'bank_account_id');
+    }
+
+    public function branch()
+    {
+        return $this->belongsTo(Branch::class, 'branch_id');
     }
 
     public function rep()
