@@ -1085,4 +1085,163 @@ class WebWorkflowTest extends TestCase
             ->assertJsonPath('data.branch_summary.0.current_cash_in_hand', 6500);
     }
 
+    public function test_branch_admin_multi_branch_assignment_and_isolation(): void
+    {
+        $data = $this->fixture();
+        $branchA = $data['branch'];
+        $branchB = Branch::create(['name' => 'Galle Hub', 'code' => 'GAL', 'opening_cash_in_hand' => 5000]);
+        $branchC = Branch::create(['name' => 'Jaffna Hub', 'code' => 'JAF', 'opening_cash_in_hand' => 7000]);
+
+        $created = $this->postJson('/api/v1/branch-admins', [
+            'name' => 'Multi Branch Admin',
+            'phone' => '0775551111',
+            'password' => 'secret123',
+            'branch_ids' => [$branchA->id, $branchB->id],
+        ])->assertCreated()
+            ->assertJsonPath('data.branch_id', $branchA->id)
+            ->assertJsonPath('data.branch_ids.0', $branchA->id)
+            ->assertJsonPath('data.branch_ids.1', $branchB->id)
+            ->json('data');
+
+        $admin = User::findOrFail($created['id']);
+
+        // Update assignment to Branch B & C, dropping Branch A
+        $this->putJson('/api/v1/branch-admins/'.$admin->id, [
+            'branch_ids' => [$branchB->id, $branchC->id],
+        ])->assertOk()
+            ->assertJsonPath('data.branch_id', $branchB->id)
+            ->assertJsonPath('data.branch_ids.0', $branchB->id)
+            ->assertJsonPath('data.branch_ids.1', $branchC->id);
+
+        // Re-assign Branch A & B for login & access tests
+        $this->putJson('/api/v1/branch-admins/'.$admin->id, [
+            'branch_ids' => [$branchA->id, $branchB->id],
+        ])->assertOk();
+
+        Sanctum::actingAs($admin->fresh());
+
+        // Auth token check exposes all assigned branches
+        $this->getJson('/api/check-token')
+            ->assertOk()
+            ->assertJsonCount(2, 'data.user.branches')
+            ->assertJsonPath('data.user.branch_ids.0', $branchA->id)
+            ->assertJsonPath('data.user.branch_ids.1', $branchB->id);
+
+        // Branches listing sees A & B only, never C
+        $visibleIds = collect($this->getJson('/api/branches')->assertOk()->json('data'))->pluck('id')->all();
+        $this->assertContains($branchA->id, $visibleIds);
+        $this->assertContains($branchB->id, $visibleIds);
+        $this->assertNotContains($branchC->id, $visibleIds);
+
+        // Route creation succeeds in both assigned branches and is forbidden in C
+        $this->postJson('/api/routes', [
+            'branch_id' => $branchB->id,
+            'route_name' => 'Galle Town',
+        ])->assertCreated()->assertJsonPath('data.branchId', $branchB->id);
+
+        $this->postJson('/api/routes', [
+            'branch_id' => $branchC->id,
+            'route_name' => 'Jaffna Town',
+        ])->assertForbidden();
+
+        // Cash deposit allowed for assigned branch B and deducts branch B cash
+        $bankB = BankAccount::create([
+            'branch_id' => $branchB->id,
+            'bank_name' => 'BOC Galle',
+            'account_name' => 'Galle Branch',
+            'account_number' => 'GAL-001',
+            'currency' => 'LKR',
+            'is_active' => true,
+            'current_balance' => 1000,
+        ]);
+        $this->postJson('/api/v1/bank-deposits', [
+            'branch_id' => $branchB->id,
+            'bank_account_id' => $bankB->id,
+            'amount' => 1200,
+        ])->assertCreated()
+            ->assertJsonPath('data.deposit.branch_id', $branchB->id)
+            ->assertJsonPath('data.updated_balance', 2200);
+
+        $this->getJson('/api/v1/bank-accounts-summary')
+            ->assertOk()
+            ->assertJsonPath('data.current_cash_in_hand_by_branch.'.$branchB->id, 3800);
+    }
+
+    public function test_branch_admin_section_permissions_persist_and_enforce_access(): void
+    {
+        $data = $this->fixture();
+        $branch = $data['branch'];
+
+        $created = $this->postJson('/api/v1/branch-admins', [
+            'name' => 'Scoped Perm Admin',
+            'phone' => '0778889999',
+            'password' => 'secret123',
+            'branch_ids' => [$branch->id],
+            'permissions' => ['dashboard', 'dsr-audit'],
+        ])->assertCreated()
+            ->assertJsonPath('data.permissions.0', 'dashboard')
+            ->assertJsonPath('data.permissions.1', 'dsr-audit')
+            ->json('data');
+
+        $admin = User::findOrFail($created['id']);
+        Sanctum::actingAs($admin);
+
+        // Allowed section reads/token check succeed
+        $this->getJson('/api/check-token')
+            ->assertOk()
+            ->assertJsonPath('data.user.permissions.0', 'dashboard')
+            ->assertJsonPath('data.user.permissions.1', 'dsr-audit');
+        $this->getJson('/api/v1/daily-settlements')->assertOk();
+
+        // Restricted sections (grn, payroll, cash-bank) are blocked
+        $this->getJson('/api/grn')->assertForbidden();
+        $this->getJson('/api/payroll')->assertForbidden();
+        $this->postJson('/api/v1/bank-deposits', [
+            'branch_id' => $branch->id,
+            'bank_account_id' => 999,
+            'amount' => 100,
+        ])->assertForbidden();
+
+        // Central Agent updates permissions to add cash-bank
+        Sanctum::actingAs($data['agent']);
+        $this->putJson('/api/v1/branch-admins/'.$admin->id, [
+            'permissions' => ['dashboard', 'dsr-audit', 'cash-bank'],
+        ])->assertOk()
+            ->assertJsonCount(3, 'data.permissions');
+
+        Sanctum::actingAs($admin->fresh());
+        $this->getJson('/api/v1/bank-accounts')->assertOk();
+        $this->getJson('/api/payroll')->assertForbidden();
+    }
+
+    public function test_only_central_agent_can_edit_grn(): void
+    {
+        $data = $this->fixture();
+        $grnId = $this->postJson('/api/grn', [
+            'branch_id' => $data['branch']->id,
+            'supplier_invoice_no' => 'AGENT-EDIT-1',
+            'items' => [['item_id' => $data['item']->id, 'quantity_received' => 5, 'unit_price' => 50]],
+        ])->assertCreated()->json('data.id');
+
+        $branchAdmin = User::create([
+            'name' => 'Branch Officer',
+            'email' => 'grnofficer@sundaram.lk',
+            'phone' => '0770001122',
+            'password' => Hash::make('secret123'),
+            'role' => 'BRANCH_ADMIN',
+            'branch_id' => $data['branch']->id,
+            'permissions' => ['grn'],
+            'status' => 'ACTIVE',
+        ]);
+        $branchAdmin->syncBranches([$data['branch']->id]);
+
+        Sanctum::actingAs($branchAdmin);
+        $this->putJson('/api/grn/'.$grnId, ['notes' => 'Branch admin attempt'])->assertForbidden();
+
+        Sanctum::actingAs($data['agent']);
+        $this->putJson('/api/grn/'.$grnId, ['notes' => 'Agent updated'])
+            ->assertOk()
+            ->assertJsonPath('data.notes', 'Agent updated');
+    }
+
 }

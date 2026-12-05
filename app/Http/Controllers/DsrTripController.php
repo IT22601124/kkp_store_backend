@@ -39,11 +39,11 @@ class DsrTripController extends Controller
 
     public function index(Request $request)
     {
-        $scopedBranchId = BranchScope::branchId($request->user());
+        $scopedBranchIds = BranchScope::branchIds($request->user());
         $trips = DsrTrip::with('bankDeposits.bankAccount')
-            ->when($scopedBranchId !== null, fn ($q) => $q->where(function ($sub) use ($scopedBranchId) {
-                $sub->whereHas('referrer.dsrProfile', fn ($pq) => $pq->where('branch_id', $scopedBranchId))
-                    ->orWhereHas('route', fn ($rq) => $rq->where('branch_id', $scopedBranchId));
+            ->when($scopedBranchIds !== null, fn ($q) => $q->where(function ($sub) use ($scopedBranchIds) {
+                $sub->whereHas('referrer.dsrProfile', fn ($pq) => $pq->whereIn('branch_id', $scopedBranchIds))
+                    ->orWhereHas('route', fn ($rq) => $rq->whereIn('branch_id', $scopedBranchIds));
             }))
             ->orderBy('id', 'desc')->get();
         return response()->json([

@@ -496,9 +496,9 @@ class MobileSaleController extends Controller
     {
         abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN']), 403);
         try {
-            $scopedBranchId = BranchScope::branchId($request->user());
+            $scopedBranchIds = BranchScope::branchIds($request->user());
             $query = DailySettlement::with(['items.item', 'rep.dsrProfile', 'dsrTrip.route', 'bankDeposits.bankAccount'])
-                ->when($scopedBranchId !== null, fn ($q) => $q->whereHas('rep.dsrProfile', fn ($pq) => $pq->where('branch_id', $scopedBranchId)));
+                ->when($scopedBranchIds !== null, fn ($q) => $q->whereHas('rep.dsrProfile', fn ($pq) => $pq->whereIn('branch_id', $scopedBranchIds)));
 
             if ($request->has('rep_id')) {
                 $query->where('rep_id', $request->query('rep_id'));

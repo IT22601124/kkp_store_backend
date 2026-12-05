@@ -82,9 +82,9 @@ class TargetController extends Controller
 
     public function index(Request $request)
     {
-        $scopedBranchId = BranchScope::branchId($request->user());
+        $scopedBranchIds = BranchScope::branchIds($request->user());
         $query = MonthlyTarget::with('referrer')
-            ->when($scopedBranchId !== null, fn ($q) => $q->whereHas('referrer.dsrProfile', fn ($pq) => $pq->where('branch_id', $scopedBranchId)))
+            ->when($scopedBranchIds !== null, fn ($q) => $q->whereHas('referrer.dsrProfile', fn ($pq) => $pq->whereIn('branch_id', $scopedBranchIds)))
             ->orderBy('target_month', 'desc')->orderBy('id', 'desc');
 
         if ($request->has('referrer_id')) {

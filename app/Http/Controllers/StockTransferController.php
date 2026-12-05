@@ -22,9 +22,9 @@ class StockTransferController extends Controller
     use FirebaseNotification;
     public function index(Request $request)
     {
-        $scopedBranchId = BranchScope::branchId($request->user());
+        $scopedBranchIds = BranchScope::branchIds($request->user());
         $transfers = StockTransfer::with(['fromBranch', 'toReferrer', 'items.item'])
-            ->when($scopedBranchId !== null, fn ($q) => $q->where('from_branch_id', $scopedBranchId))
+            ->when($scopedBranchIds !== null, fn ($q) => $q->whereIn('from_branch_id', $scopedBranchIds))
             ->orderBy('id', 'desc')
             ->get();
 

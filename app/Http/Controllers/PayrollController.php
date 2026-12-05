@@ -31,8 +31,8 @@ class PayrollController extends Controller
 
     public function index(Request $request)
     {
-        $scopedBranchId = BranchScope::branchId($request->user());
-        $payrolls = SalaryPayroll::when($scopedBranchId !== null, fn ($q) => $q->whereHas('referrer.dsrProfile', fn ($pq) => $pq->where('branch_id', $scopedBranchId)))
+        $scopedBranchIds = BranchScope::branchIds($request->user());
+        $payrolls = SalaryPayroll::when($scopedBranchIds !== null, fn ($q) => $q->whereHas('referrer.dsrProfile', fn ($pq) => $pq->whereIn('branch_id', $scopedBranchIds)))
             ->latest('id')->get();
         return response()->json(['success' => true, 'data' => $payrolls]);
     }

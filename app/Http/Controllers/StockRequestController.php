@@ -24,17 +24,13 @@ class StockRequestController extends Controller
 
         if ($request->user()->role === 'DSR_REP') {
             $query->where('rep_id', $request->user()->id);
-        } elseif (($scopedBranchId = BranchScope::branchId($request->user())) !== null) {
-            $query->where('branch_id', $scopedBranchId);
+        } elseif (($scopedBranchIds = BranchScope::filterBranchIds($request->user(), $request->query('branch_id'))) !== null) {
+            $query->whereIn('branch_id', $scopedBranchIds);
             if ($request->filled('rep_id')) {
                 $query->where('rep_id', $request->query('rep_id'));
             }
         } elseif ($request->filled('rep_id')) {
             $query->where('rep_id', $request->query('rep_id'));
-        }
-
-        if (BranchScope::branchId($request->user()) === null && $request->filled('branch_id') && is_numeric($request->query('branch_id'))) {
-            $query->where('branch_id', (int) $request->query('branch_id'));
         }
 
         if ($request->filled('status')) {

@@ -17,9 +17,9 @@ class GrnController extends Controller
 {
     public function index(Request $request)
     {
-        $scopedBranchId = BranchScope::branchId($request->user());
+        $scopedBranchIds = BranchScope::branchIds($request->user());
         $grns = GoodsReceivedNote::with(['branch', 'items.item', 'bankAccount'])
-            ->when($scopedBranchId !== null, fn ($q) => $q->where('branch_id', $scopedBranchId))
+            ->when($scopedBranchIds !== null, fn ($q) => $q->whereIn('branch_id', $scopedBranchIds))
             ->latest('id')->get();
         return response()->json(['success' => true, 'data' => $grns]);
     }
@@ -51,11 +51,17 @@ class GrnController extends Controller
 
     private function lines(array $data): array
     {
-        return array_map(fn ($line) => [
-            'item_id' => $line['item_id'], 'quantity_received' => $line['quantity_received'],
-            'unit_price' => $line['unit_price'], 'total_amount' => round($line['quantity_received'] * $line['unit_price'], 2),
-            'batch_number' => $line['batch_number'] ?? 'BATCH-'.strtoupper(bin2hex(random_bytes(6))),
-        ], $data);
+        return array_map(function ($line) {
+            $batch = trim((string) ($line['batch_number'] ?? ''));
+
+            return [
+                'item_id' => $line['item_id'],
+                'quantity_received' => $line['quantity_received'],
+                'unit_price' => $line['unit_price'],
+                'total_amount' => round($line['quantity_received'] * $line['unit_price'], 2),
+                'batch_number' => $batch !== '' ? $batch : 'BATCH-'.strtoupper(bin2hex(random_bytes(6))),
+            ];
+        }, $data);
     }
 
     private function payment(array $data, ?GoodsReceivedNote $grn = null): array
@@ -139,6 +145,7 @@ class GrnController extends Controller
 
     public function update(Request $request, int $id)
     {
+        BranchScope::requireGlobalAdmin($request->user(), 'Only central agent accounts can edit a GRN.');
         $data = $this->input($request, true);
         unset($data['request_key']);
         $grn = DB::transaction(function () use ($data, $request, $id) {

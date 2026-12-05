@@ -24,9 +24,9 @@ class NotificationBroadcastController extends Controller
 
     private function audience(Request $request): array
     {
-        $scopedBranchId = BranchScope::branchId($request->user());
+        $scopedBranchIds = BranchScope::branchIds($request->user());
         $reps = User::where('role', 'DSR_REP')->where('status', 'ACTIVE')
-            ->when($scopedBranchId !== null, fn ($q) => $q->whereHas('dsrProfile', fn ($pq) => $pq->where('branch_id', $scopedBranchId)))
+            ->when($scopedBranchIds !== null, fn ($q) => $q->whereHas('dsrProfile', fn ($pq) => $pq->whereIn('branch_id', $scopedBranchIds)))
             ->get(['id', 'fcm_token']);
         $tokens = $reps->pluck('fcm_token');
         $registered = $tokens->filter(fn ($token) => is_string($token) && trim($token) !== '');

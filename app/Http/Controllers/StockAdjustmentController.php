@@ -17,9 +17,9 @@ class StockAdjustmentController extends Controller
 {
     public function index(Request $request)
     {
-        $scopedBranchId = BranchScope::branchId($request->user());
+        $scopedBranchIds = BranchScope::branchIds($request->user());
         $rows = StockAdjustment::with(['branch', 'referrer', 'item'])
-            ->when($scopedBranchId !== null, fn ($q) => $q->where('branch_id', $scopedBranchId))
+            ->when($scopedBranchIds !== null, fn ($q) => $q->whereIn('branch_id', $scopedBranchIds))
             ->latest('id')->get();
         return response()->json(['success' => true, 'data' => $rows]);
     }

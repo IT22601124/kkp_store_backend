@@ -34,8 +34,14 @@ class BankAccountController extends Controller
                 $query->where('is_active', true);
             }
 
-            if (($scopedBranchId = BranchScope::branchId($request->user())) !== null) {
-                $query->where('branch_id', $scopedBranchId);
+            if (($scopedBranchIds = BranchScope::branchIds($request->user())) !== null) {
+                $branchFilter = $request->query('branch_id');
+                if ($branchFilter !== null && is_numeric($branchFilter)) {
+                    BranchScope::ensureBranch($request->user(), $branchFilter);
+                    $query->where('branch_id', (int) $branchFilter);
+                } else {
+                    $query->whereIn('branch_id', $scopedBranchIds);
+                }
             } elseif ($request->filled('branch_id')) {
                 $branchFilter = (string) $request->query('branch_id');
                 if ($branchFilter === 'shared' || $branchFilter === 'unassigned') {
@@ -83,16 +89,21 @@ class BankAccountController extends Controller
             $query = BankAccount::with('branch:id,name,code')
                 ->where('is_active', true);
 
-            $scopedBranchId = BranchScope::branchId($user);
-            if ($scopedBranchId === null && $user && $user->role === 'DSR_REP') {
+            $scopedBranchIds = BranchScope::branchIds($user);
+            if ($scopedBranchIds === null && $user && $user->role === 'DSR_REP') {
                 $repBranchId = $user->dsrProfile?->branch_id ?? $user->branch_id;
                 if ($repBranchId !== null) {
-                    $scopedBranchId = (int) $repBranchId;
+                    $scopedBranchIds = [(int) $repBranchId];
                 }
             }
 
-            if ($scopedBranchId !== null) {
-                $query->where('branch_id', $scopedBranchId);
+            if ($scopedBranchIds !== null) {
+                $branchFilter = $request->query('branch_id');
+                if ($user && $user->isBranchAdmin() && $branchFilter !== null && is_numeric($branchFilter) && in_array((int) $branchFilter, $scopedBranchIds, true)) {
+                    $query->where('branch_id', (int) $branchFilter);
+                } else {
+                    $query->whereIn('branch_id', $scopedBranchIds);
+                }
             } elseif ($request->filled('branch_id')) {
                 $branchFilter = (string) $request->query('branch_id');
                 if ($branchFilter === 'shared' || $branchFilter === 'unassigned') {
@@ -149,11 +160,13 @@ class BankAccountController extends Controller
             }
 
             $user = $request->user();
-            if (($scopedBranchId = BranchScope::branchId($user)) !== null) {
-                if (isset($validated['branch_id']) && (int) $validated['branch_id'] !== $scopedBranchId) {
-                    abort(403, 'You can only create bank accounts for your assigned branch.');
+            if (($scopedBranchIds = BranchScope::branchIds($user)) !== null) {
+                if (isset($validated['branch_id'])) {
+                    BranchScope::ensureBranch($user, $validated['branch_id'], 'You can only create bank accounts for your assigned branch.');
+                    $validated['branch_id'] = (int) $validated['branch_id'];
+                } else {
+                    $validated['branch_id'] = $scopedBranchIds[0];
                 }
-                $validated['branch_id'] = $scopedBranchId;
             } else {
                 $validated['branch_id'] = $request->filled('branch_id') ? (int) $request->input('branch_id') : null;
             }
@@ -283,11 +296,9 @@ class BankAccountController extends Controller
             }
             unset($validated['current_balance'], $validated['opening_balance']);
             if ($request->has('branch_id')) {
-                if (($scopedBranchId = BranchScope::branchId($request->user())) !== null) {
-                    if ((int) $request->input('branch_id') !== $scopedBranchId) {
-                        abort(403, 'You cannot move a bank account to another branch.');
-                    }
-                    $validated['branch_id'] = $scopedBranchId;
+                if (BranchScope::branchIds($request->user()) !== null) {
+                    BranchScope::ensureBranch($request->user(), $request->input('branch_id'), 'You cannot move a bank account to another branch.');
+                    $validated['branch_id'] = (int) $request->input('branch_id');
                 } else {
                     $validated['branch_id'] = $request->filled('branch_id') ? (int) $request->input('branch_id') : null;
                 }
@@ -468,9 +479,9 @@ class BankAccountController extends Controller
     public function getAccountSummary(Request $request)
     {
         try {
-            $scopedBranchId = BranchScope::branchId($request->user());
+            $scopedBranchIds = BranchScope::branchIds($request->user());
             $accounts = BankAccount::with('branch:id,name,code')->withCount(['salePayments', 'dsrBankDeposits'])
-                ->when($scopedBranchId !== null, fn ($q) => $q->where('branch_id', $scopedBranchId))
+                ->when($scopedBranchIds !== null, fn ($q) => $q->whereIn('branch_id', $scopedBranchIds))
                 ->get();
 
             $totalBalance = (float) $accounts->sum('current_balance');
@@ -480,13 +491,13 @@ class BankAccountController extends Controller
             $grnCashByBranch = DB::table('grn_payment_postings')
                 ->join('goods_received_notes', 'goods_received_notes.id', '=', 'grn_payment_postings.goods_received_note_id')
                 ->where('grn_payment_postings.payment_method', 'CASH')
-                ->when($scopedBranchId !== null, fn ($q) => $q->where('goods_received_notes.branch_id', $scopedBranchId))
+                ->when($scopedBranchIds !== null, fn ($q) => $q->whereIn('goods_received_notes.branch_id', $scopedBranchIds))
                 ->groupBy('goods_received_notes.branch_id')
                 ->select('goods_received_notes.branch_id', DB::raw('SUM(grn_payment_postings.amount) as total_amount'))
                 ->get()
                 ->mapWithKeys(fn ($row) => [(string) $row->branch_id => round((float) $row->total_amount, 2)]);
 
-            $branches = Branch::when($scopedBranchId !== null, fn ($q) => $q->whereKey($scopedBranchId))
+            $branches = Branch::when($scopedBranchIds !== null, fn ($q) => $q->whereIn('id', $scopedBranchIds))
                 ->orderBy('id', 'asc')->get(['id', 'name', 'code', 'opening_cash_in_hand']);
 
             $cashSalesByBranch = [];
@@ -501,7 +512,7 @@ class BankAccountController extends Controller
 
             foreach ($completedSales as $sale) {
                 $saleBranchId = (int) ($sale->branch_id ?: $sale->rep?->dsrProfile?->branch_id ?: $sale->shop?->route?->branch_id ?: 0);
-                if ($scopedBranchId !== null && $saleBranchId !== $scopedBranchId) {
+                if ($scopedBranchIds !== null && !in_array($saleBranchId, $scopedBranchIds, true)) {
                     continue;
                 }
                 $branchKey = (string) ($saleBranchId ?: 'unassigned');
@@ -540,7 +551,7 @@ class BankAccountController extends Controller
                 ->get(['id', 'rep_id', 'settlement_date', 'total_cash_collected', 'total_credit_collected']);
             foreach ($settlements as $settlement) {
                 $dsBranchId = (int) ($settlement->rep?->dsrProfile?->branch_id ?: 0);
-                if ($scopedBranchId !== null && $dsBranchId !== $scopedBranchId) {
+                if ($scopedBranchIds !== null && !in_array($dsBranchId, $scopedBranchIds, true)) {
                     continue;
                 }
                 $dateKey = $settlement->rep_id . '|' . $settlement->settlement_date->format('Y-m-d');
@@ -563,7 +574,7 @@ class BankAccountController extends Controller
                     continue;
                 }
                 $depBranchId = (int) ($deposit->branch_id ?: $deposit->bankAccount?->branch_id ?: 0);
-                if ($scopedBranchId !== null && $depBranchId !== $scopedBranchId) {
+                if ($scopedBranchIds !== null && !in_array($depBranchId, $scopedBranchIds, true)) {
                     continue;
                 }
                 $branchKey = (string) ($depBranchId ?: 'unassigned');
@@ -727,8 +738,9 @@ class BankAccountController extends Controller
                 }
             }
             $user = $request->user();
-            $scopedBranchId = BranchScope::branchId($user);
-            $sourceBranchId = $scopedBranchId ?? ($validated['branch_id'] ?? ($account->branch_id ? (int) $account->branch_id : null));
+            $sourceBranchId = !empty($validated['branch_id'])
+                ? (int) $validated['branch_id']
+                : ($account->branch_id ? (int) $account->branch_id : BranchScope::branchId($user));
 
             $deposit = DsrBankDeposit::create([
                 'request_key' => $validated['request_key'] ?? null,

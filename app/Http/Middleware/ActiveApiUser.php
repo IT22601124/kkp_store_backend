@@ -16,8 +16,13 @@ class ActiveApiUser
         if (strtoupper($user->status) !== 'ACTIVE') {
             return response()->json(['success' => false, 'code' => 'ACCOUNT_INACTIVE', 'message' => 'Your account is inactive.'], 403);
         }
-        if ($user->role === 'BRANCH_ADMIN' && !$user->branch_id) {
-            return response()->json(['success' => false, 'code' => 'BRANCH_UNASSIGNED', 'message' => 'Your branch admin account is not assigned to a branch.'], 403);
+        if ($user->role === 'BRANCH_ADMIN') {
+            if ($user->assignedBranchIds() === []) {
+                return response()->json(['success' => false, 'code' => 'BRANCH_UNASSIGNED', 'message' => 'Your branch admin account is not assigned to a branch.'], 403);
+            }
+            if ($user->permissions !== null) {
+                $this->enforceBranchAdminPermissions($request, $user);
+            }
         }
         if ($user->role === 'DSR_REP') {
             abort_if($user->dsrProfile && $user->dsrProfile->dsr_status === 'INACTIVE', 403, 'Your rep profile is inactive.');
@@ -47,5 +52,54 @@ class ActiveApiUser
         }
 
         return $next($request);
+    }
+
+    private function enforceBranchAdminPermissions(Request $request, \App\Models\User $user): void
+    {
+        $actionName = $request->route()?->getActionName() ?? '';
+        [$controller, $method] = explode('@', $actionName) + [null, null];
+        $controller = str_replace('App\\Http\\Controllers\\', '', (string) $controller);
+        $isRead = in_array($request->method(), ['GET', 'HEAD'], true);
+
+        $rules = [
+            'NotificationBroadcastController' => ['read' => ['notifications'], 'write' => ['notifications']],
+            'PayrollController' => ['read' => ['payroll', 'reports'], 'write' => ['payroll']],
+            'TargetController' => ['read' => ['targets', 'reports'], 'write' => ['targets']],
+            'GrnController' => ['read' => ['grn', 'reports'], 'write' => ['grn']],
+            'BankAccountController' => [
+                'read' => ['cash-bank', 'grn', 'cash-sheet', 'reports'],
+                'write' => ['cash-bank'],
+            ],
+            'BankLedgerController' => ['read' => ['cash-bank', 'dsr-audit', 'reports'], 'write' => ['cash-bank', 'dsr-audit']],
+            'BankTransferController' => ['read' => ['cash-bank', 'dsr-audit', 'reports'], 'write' => ['cash-bank', 'dsr-audit']],
+            'BranchStockTransferController' => ['read' => ['stock-transfers', 'dashboard', 'reports'], 'write' => ['stock-transfers']],
+            'StockTransferController' => ['read' => ['stock-transfers', 'dashboard', 'reports', 'targets'], 'write' => ['stock-transfers']],
+            'StockAdjustmentController' => ['read' => ['stock-transfers', 'reports'], 'write' => ['stock-transfers']],
+            'StockRequestController' => ['write' => ['stock-transfers']],
+            'RepStockController' => ['write' => ['stock-transfers']],
+            'CategoryController' => ['write' => ['items']],
+            'ItemController' => ['write' => ['items']],
+            'RepController' => ['write' => ['referrers']],
+            'RouteController' => ['write' => ['routes']],
+            'ShopController' => ['write' => ['shops-routes']],
+            'ShopCreditLimitRequestController' => ['write' => ['shops-routes']],
+            'DsrTripController' => ['write' => ['dsr-audit']],
+            'v1\\MobileSaleController' => [
+                'write' => ['dsr-audit', 'shops-routes'],
+            ],
+            'SaleController' => ['write' => ['dsr-audit', 'shops-routes', 'cash-bank']],
+        ];
+
+        $bucket = $rules[$controller][$isRead ? 'read' : 'write'] ?? null;
+        if ($bucket === null) {
+            return;
+        }
+
+        // Exclude read-only GET routes on StockRequestController/RepStockController from write check
+        if ($controller === 'StockRequestController' && $method === 'index') {
+            return;
+        }
+
+        abort_unless($user->hasSectionPermission($bucket), 403, 'You do not have permission to access this portal section.');
     }
 }

@@ -14,6 +14,7 @@ use App\Http\Traits\FirebaseNotification;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use Throwable;
+use App\Services\BranchScope;
 use App\Services\RepAccess;
 use App\Services\ShopFormatter;
 use Illuminate\Support\Facades\DB;
@@ -116,9 +117,10 @@ class MobileShopController extends Controller
         }
         if ($user->isBranchAdmin()) {
             $route = Route::find($routeId);
-            if (!$route || (int) $route->branch_id !== (int) $user->branch_id) {
+            if (!$route) {
                 abort(403, 'Use a route belonging to your assigned branch.');
             }
+            BranchScope::ensureBranch($user, $route->branch_id, 'Use a route belonging to your assigned branch.');
         }
         if ($user->role === 'DSR_REP') {
             if ($shop === null) {

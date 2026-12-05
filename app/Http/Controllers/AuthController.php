@@ -60,7 +60,7 @@ class AuthController extends Controller
                 return $this->errorResponse('Your account is inactive', 403);
             }
 
-            if ($user->role === 'BRANCH_ADMIN' && !$user->branch_id) {
+            if ($user->role === 'BRANCH_ADMIN' && $user->assignedBranchIds() === []) {
                 return $this->errorResponse('Your branch admin account is not assigned to a branch.', 403);
             }
 
@@ -72,7 +72,7 @@ class AuthController extends Controller
             if (!empty($fcmToken)) {
                 $user->update(['fcm_token' => $fcmToken]);
             }
-            $user->load('branch:id,name,code');
+            $user->load(['branch:id,name,code', 'branches:id,name,code']);
             // 5. Return successful response
             return $this->successResponse(
                 [
@@ -123,7 +123,7 @@ class AuthController extends Controller
     public function checkToken(Request $request)
     {
         try {
-            $user = $request->user()->load('branch:id,name,code');
+            $user = $request->user()->load(['branch:id,name,code', 'branches:id,name,code']);
             return $this->successResponse(
                 [
                     'valid' => true,

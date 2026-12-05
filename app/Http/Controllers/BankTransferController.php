@@ -190,8 +190,8 @@ class BankTransferController extends Controller
                 'sale' => function ($q) {
                     $q->with(['shop', 'rep:id,name,phone', 'branch:id,name,code']);
                 },
-            ])->when(($scopedBranchId = BranchScope::branchId($request->user())) !== null, function ($q) use ($scopedBranchId) {
-                $q->whereHas('sale', fn ($sq) => $sq->where('branch_id', $scopedBranchId));
+            ])->when(($scopedBranchIds = BranchScope::branchIds($request->user())) !== null, function ($q) use ($scopedBranchIds) {
+                $q->whereHas('sale', fn ($sq) => $sq->whereIn('branch_id', $scopedBranchIds));
             })->where(function ($q) {
                 $q->whereNotNull('bank_account_id')
                   ->orWhereIn('payment_type', ['ONLINE', 'BANK_TRANSFER', 'TRANSFER'])

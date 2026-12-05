@@ -15,10 +15,10 @@ class BranchStockTransferController extends Controller
 {
     public function index(Request $request)
     {
-        $scopedBranchId = BranchScope::branchId($request->user());
+        $scopedBranchIds = BranchScope::branchIds($request->user());
         $transfers = BranchStockTransfer::with(['fromBranch', 'toBranch', 'creator:id,name'])
-            ->when($scopedBranchId !== null, fn ($q) => $q->where(function ($sub) use ($scopedBranchId) {
-                $sub->where('from_branch_id', $scopedBranchId)->orWhere('to_branch_id', $scopedBranchId);
+            ->when($scopedBranchIds !== null, fn ($q) => $q->where(function ($sub) use ($scopedBranchIds) {
+                $sub->whereIn('from_branch_id', $scopedBranchIds)->orWhereIn('to_branch_id', $scopedBranchIds);
             }))
             ->latest('id')->get();
         return response()->json(['success' => true, 'data' => $transfers]);

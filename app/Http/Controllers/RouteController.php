@@ -35,10 +35,8 @@ class RouteController extends Controller
         $query = Route::with(['branch', 'referrer'])->withCount('shops');
         if ($request->user()->role === 'DSR_REP') {
             $query->where('id', $request->user()->dsrProfile?->assigned_route_id ?? 0);
-        } elseif (($scopedBranchId = BranchScope::branchId($request->user())) !== null) {
-            $query->where('branch_id', $scopedBranchId);
-        } elseif ($request->filled('branch_id')) {
-            $query->where('branch_id', $request->query('branch_id'));
+        } elseif (($scopedBranchIds = BranchScope::filterBranchIds($request->user(), $request->query('branch_id'))) !== null) {
+            $query->whereIn('branch_id', $scopedBranchIds);
         }
 
         if ($request->filled('assigned_referrer_id')) {
@@ -65,12 +63,15 @@ class RouteController extends Controller
 
     public function store(Request $request)
     {
-        if (($scopedBranchId = BranchScope::branchId($request->user())) !== null) {
+        if (($scopedBranchIds = BranchScope::branchIds($request->user())) !== null) {
             $requestedBranch = $request->input('branch_id') ?? $request->input('branchId');
-            if ($requestedBranch !== null && (int) $requestedBranch !== $scopedBranchId) {
-                abort(403, 'You can only create routes for your assigned branch.');
+            if ($requestedBranch !== null) {
+                BranchScope::ensureBranch($request->user(), $requestedBranch, 'You can only create routes for your assigned branch.');
+                $resolvedBranch = (int) $requestedBranch;
+            } else {
+                $resolvedBranch = $scopedBranchIds[0];
             }
-            $request->merge(['branch_id' => $scopedBranchId, 'branchId' => $scopedBranchId]);
+            $request->merge(['branch_id' => $resolvedBranch, 'branchId' => $resolvedBranch]);
         }
 
         $validated = $request->validate([

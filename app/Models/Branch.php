@@ -56,6 +56,8 @@ class Branch extends Model
      */
     public function branchAdmins()
     {
-        return $this->hasMany(User::class, 'branch_id')->where('role', 'BRANCH_ADMIN');
+        return $this->belongsToMany(User::class, 'branch_user')
+            ->where('users.role', 'BRANCH_ADMIN')
+            ->withTimestamps();
     }
 }

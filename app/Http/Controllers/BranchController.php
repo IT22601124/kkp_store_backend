@@ -20,11 +20,11 @@ class BranchController extends Controller
     public function index(Request $request)
     {
         try {
-            $scopedBranchId = BranchScope::branchId($request->user());
+            $scopedBranchIds = BranchScope::branchIds($request->user());
             $branches = Branch::with(['stocks' => function ($q) {
                 $q->whereNull('referrer_id');
             }])
-                ->when($scopedBranchId !== null, fn ($q) => $q->whereKey($scopedBranchId))
+                ->when($scopedBranchIds !== null, fn ($q) => $q->whereIn('id', $scopedBranchIds))
                 ->latest()->get()->map(function ($branch) {
                 $actualStockSum = (float) $branch->stocks->sum(function ($s) {
                     return (float) ($s->total_value ?? ($s->quantity * $s->unit_cost));

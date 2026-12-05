@@ -100,16 +100,10 @@ class ShopCreditLimitRequestController extends Controller
 
         if ($user->role === 'DSR_REP') {
             $query->where('requested_by', $user->id);
-        } elseif (($scopedBranchId = BranchScope::branchId($user)) !== null) {
-            $query->where(function ($q) use ($scopedBranchId) {
-                $q->where('branch_id', $scopedBranchId)
-                    ->orWhereHas('shop.route', fn ($rq) => $rq->where('branch_id', $scopedBranchId));
-            });
-        } elseif ($request->filled('branch_id') && is_numeric($request->query('branch_id'))) {
-            $branchId = (int) $request->query('branch_id');
-            $query->where(function ($q) use ($branchId) {
-                $q->where('branch_id', $branchId)
-                    ->orWhereHas('shop.route', fn ($rq) => $rq->where('branch_id', $branchId));
+        } elseif (($scopedBranchIds = BranchScope::filterBranchIds($user, $request->query('branch_id'))) !== null) {
+            $query->where(function ($q) use ($scopedBranchIds) {
+                $q->whereIn('branch_id', $scopedBranchIds)
+                    ->orWhereHas('shop.route', fn ($rq) => $rq->whereIn('branch_id', $scopedBranchIds));
             });
         }
 

@@ -35,8 +35,8 @@ class RepStockController extends Controller
             if ($request->user()->role === 'DSR_REP') {
                 $query->where('rep_id', $request->user()->id);
             } else {
-                if (($scopedBranchId = BranchScope::branchId($request->user())) !== null) {
-                    $query->whereHas('rep.dsrProfile', fn ($q) => $q->where('branch_id', $scopedBranchId));
+                if (($scopedBranchIds = BranchScope::branchIds($request->user())) !== null) {
+                    $query->whereHas('rep.dsrProfile', fn ($q) => $q->whereIn('branch_id', $scopedBranchIds));
                 }
                 if ($request->has('rep_id')) {
                     $query->where('rep_id', $request->query('rep_id'));

@@ -15,12 +15,12 @@ class BankLedgerController extends Controller
 {
     public function deposits(Request $request)
     {
-        $scopedBranchId = BranchScope::branchId($request->user());
+        $scopedBranchIds = BranchScope::branchIds($request->user());
         $rows = DsrBankDeposit::with(['bankAccount', 'branch:id,name,code', 'rep.dsrProfile'])
-            ->when($scopedBranchId !== null, fn ($q) => $q->where(function ($sub) use ($scopedBranchId) {
-                $sub->where('branch_id', $scopedBranchId)
-                    ->orWhereHas('bankAccount', fn ($bq) => $bq->where('branch_id', $scopedBranchId))
-                    ->orWhereHas('rep.dsrProfile', fn ($pq) => $pq->where('branch_id', $scopedBranchId));
+            ->when($scopedBranchIds !== null, fn ($q) => $q->where(function ($sub) use ($scopedBranchIds) {
+                $sub->whereIn('branch_id', $scopedBranchIds)
+                    ->orWhereHas('bankAccount', fn ($bq) => $bq->whereIn('branch_id', $scopedBranchIds))
+                    ->orWhereHas('rep.dsrProfile', fn ($pq) => $pq->whereIn('branch_id', $scopedBranchIds));
             }))
             ->latest('id')->get();
         return response()->json(['success' => true, 'data' => $rows]);
@@ -58,11 +58,11 @@ class BankLedgerController extends Controller
 
     public function transfers(Request $request)
     {
-        $scopedBranchId = BranchScope::branchId($request->user());
+        $scopedBranchIds = BranchScope::branchIds($request->user());
         $rows = BankFundTransfer::with(['fromAccount', 'toAccount'])
-            ->when($scopedBranchId !== null, fn ($q) => $q->where(function ($sub) use ($scopedBranchId) {
-                $sub->whereHas('fromAccount', fn ($bq) => $bq->where('branch_id', $scopedBranchId))
-                    ->orWhereHas('toAccount', fn ($bq) => $bq->where('branch_id', $scopedBranchId));
+            ->when($scopedBranchIds !== null, fn ($q) => $q->where(function ($sub) use ($scopedBranchIds) {
+                $sub->whereHas('fromAccount', fn ($bq) => $bq->whereIn('branch_id', $scopedBranchIds))
+                    ->orWhereHas('toAccount', fn ($bq) => $bq->whereIn('branch_id', $scopedBranchIds));
             }))
             ->latest('id')->get();
         return response()->json(['success' => true, 'data' => $rows]);

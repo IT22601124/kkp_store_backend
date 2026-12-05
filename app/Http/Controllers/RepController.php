@@ -23,9 +23,9 @@ class RepController extends Controller
     public function index(Request $request)
     {
         try {
-            $scopedBranchId = BranchScope::branchId($request->user());
+            $scopedBranchIds = BranchScope::branchIds($request->user());
             $reps = User::where('role', 'DSR_REP')
-                ->when($scopedBranchId !== null, fn ($q) => $q->whereHas('dsrProfile', fn ($pq) => $pq->where('branch_id', $scopedBranchId)))
+                ->when($scopedBranchIds !== null, fn ($q) => $q->whereHas('dsrProfile', fn ($pq) => $pq->whereIn('branch_id', $scopedBranchIds)))
                 ->with(['dsrProfile.branch'])
                 ->latest()
                 ->get();
@@ -53,12 +53,14 @@ class RepController extends Controller
             if (!$request->has('secondary_phone') && $request->has('secondaryPhone')) {
                 $request->merge(['secondary_phone' => $request->input('secondaryPhone')]);
             }
-            if (($scopedBranchId = BranchScope::branchId($request->user())) !== null) {
+            if (($scopedBranchIds = BranchScope::branchIds($request->user())) !== null) {
                 $requestedBranch = $request->input('branch_id', $request->input('branchId'));
-                if ($requestedBranch !== null && (int) $requestedBranch !== $scopedBranchId) {
-                    abort(403, 'You can only register representatives for your assigned branch.');
+                if ($requestedBranch !== null) {
+                    BranchScope::ensureBranch($request->user(), $requestedBranch, 'You can only register representatives for your assigned branch.');
+                    $request->merge(['branch_id' => (int) $requestedBranch]);
+                } else {
+                    $request->merge(['branch_id' => $scopedBranchIds[0]]);
                 }
-                $request->merge(['branch_id' => $scopedBranchId]);
             }
 
             $validated = $request->validate([
@@ -184,21 +186,18 @@ class RepController extends Controller
                 );
             }
             BranchScope::ensureBranch($request->user(), $rep->dsrProfile?->branch_id);
-            if (($scopedBranchId = BranchScope::branchId($request->user())) !== null && $request->has('branch_id') && (int) $request->input('branch_id') !== $scopedBranchId) {
-                abort(403, 'You cannot move a representative to another branch.');
-            }
 
             $dsrProfileId = $rep->dsrProfile ? $rep->dsrProfile->id : null;
 
             if (!$request->has('secondary_phone') && $request->has('secondaryPhone')) {
                 $request->merge(['secondary_phone' => $request->input('secondaryPhone')]);
             }
-            if (($scopedBranchId = BranchScope::branchId($request->user())) !== null) {
+            if (BranchScope::branchIds($request->user()) !== null) {
                 $requestedBranch = $request->input('branch_id', $request->input('branchId'));
-                if ($requestedBranch !== null && (int) $requestedBranch !== $scopedBranchId) {
-                    abort(403, 'You can only register representatives for your assigned branch.');
+                if ($requestedBranch !== null) {
+                    BranchScope::ensureBranch($request->user(), $requestedBranch, 'You cannot move a representative to another branch.');
+                    $request->merge(['branch_id' => (int) $requestedBranch]);
                 }
-                $request->merge(['branch_id' => $scopedBranchId]);
             }
 
             $validated = $request->validate([
