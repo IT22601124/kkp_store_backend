@@ -18,16 +18,32 @@ class SalaryPayroll extends Model
         'bike_allowance',
         'fuel_allowance',
         'earned_commission',
+        'additional_additions',
         'total_deductions',
         'net_payable',
-        'fuel_advances', 'epf_etf_deduction', 'commission_breakdown', 'payment_date',
+        'fuel_advances',
+        'advance_recovery',
+        'epf_etf_deduction',
+        'additional_deductions',
+        'adjustments',
+        'commission_breakdown',
+        'payment_date',
         'payment_status'
     ];
 
-    protected $casts = ['commission_breakdown' => 'array', 'payment_date' => 'date'];
+    protected $casts = [
+        'adjustments' => 'array',
+        'commission_breakdown' => 'array',
+        'payment_date' => 'date',
+    ];
 
     public function referrer()
     {
         return $this->belongsTo(User::class, 'referrer_id');
+    }
+
+    public function advanceRecoveries()
+    {
+        return $this->hasMany(RepAdvanceRecovery::class, 'payroll_id');
     }
 }

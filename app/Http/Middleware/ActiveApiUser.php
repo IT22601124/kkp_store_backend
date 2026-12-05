@@ -64,6 +64,7 @@ class ActiveApiUser
         $rules = [
             'NotificationBroadcastController' => ['read' => ['notifications'], 'write' => ['notifications']],
             'PayrollController' => ['read' => ['payroll', 'reports'], 'write' => ['payroll']],
+            'RepAdvanceController' => ['read' => ['payroll', 'reports'], 'write' => ['payroll']],
             'TargetController' => ['read' => ['targets', 'reports'], 'write' => ['targets']],
             'GrnController' => ['read' => ['grn', 'reports'], 'write' => ['grn']],
             'BankAccountController' => [

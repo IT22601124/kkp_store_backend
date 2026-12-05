@@ -17,6 +17,7 @@ use App\Http\Controllers\ShopGpsLocationController;
 use App\Http\Controllers\DsrTripController;
 use App\Http\Controllers\TargetController;
 use App\Http\Controllers\PayrollController;
+use App\Http\Controllers\RepAdvanceController;
 use App\Http\Controllers\StockController;
 use App\Http\Controllers\RepStockController;
 use App\Http\Controllers\StockMovementController;
@@ -130,6 +131,7 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveApiUser::class])->
     Route::get('/v1/mobile/target', [TargetController::class, 'mobileCurrent']);
     Route::match(['get', 'put'], '/payroll-settings', [PayrollController::class, 'settings']);
     Route::apiResource('payroll', PayrollController::class);
+    Route::apiResource('rep-advances', RepAdvanceController::class)->only(['index', 'store', 'destroy']);
 
     // Agent Bank Account Management Routes
     Route::get('/bank-accounts-summary', [BankAccountController::class, 'getAccountSummary']);

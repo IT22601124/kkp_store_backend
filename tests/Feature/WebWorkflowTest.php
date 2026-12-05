@@ -1244,4 +1244,107 @@ class WebWorkflowTest extends TestCase
             ->assertJsonPath('data.notes', 'Agent updated');
     }
 
+    public function test_payroll_additional_adjustments_with_descriptions_calculate_net_payable(): void
+    {
+        $data = $this->fixture();
+
+        $response = $this->postJson('/api/payroll', [
+            'referrer_id' => $data['rep']->id,
+            'pay_period' => '2026-11',
+            'basic_salary' => 40000,
+            'bike_allowance' => 5000,
+            'fuel_allowance' => 3000,
+            'fuel_advances' => 1000,
+            'epf_etf_deduction' => 2000,
+            'adjustments' => [
+                ['type' => 'INCREASE', 'description' => 'Attendance & Field Bonus', 'amount' => 4500.50],
+                ['type' => 'DECREASE', 'description' => 'Shortage / Damage Recovery', 'amount' => 1500.25],
+            ],
+        ])->assertCreated()
+            ->assertJsonPath('data.additional_additions', 4500.5)
+            ->assertJsonPath('data.additional_deductions', 1500.25)
+            ->assertJsonPath('data.total_deductions', 4500.25)
+            ->assertJsonPath('data.net_payable', 48000.25);
+
+        $this->assertCount(2, $response->json('data.adjustments'));
+        $this->assertSame('Attendance & Field Bonus', $response->json('data.adjustments.0.description'));
+    }
+
+    public function test_rep_advances_support_partial_and_full_recovery_and_draft_reversal(): void
+    {
+        $data = $this->fixture();
+
+        $adv1 = $this->postJson('/api/rep-advances', [
+            'referrer_id' => $data['rep']->id,
+            'advance_date' => '2026-11-02',
+            'amount' => 5000,
+            'description' => 'Bike service advance',
+        ])->assertCreated()
+            ->assertJsonPath('data.status', 'OUTSTANDING')
+            ->assertJsonPath('data.remaining_amount', 5000)
+            ->json('data.id');
+
+        $adv2 = $this->postJson('/api/rep-advances', [
+            'referrer_id' => $data['rep']->id,
+            'advance_date' => '2026-11-10',
+            'amount' => 3000,
+            'description' => 'Personal cash advance',
+        ])->assertCreated()->json('data.id');
+
+        // Over-recovery (> 8000) rejected
+        $this->postJson('/api/payroll', [
+            'referrer_id' => $data['rep']->id,
+            'pay_period' => '2026-11',
+            'basic_salary' => 45000,
+            'advance_recovery' => 9000,
+        ])->assertUnprocessable();
+
+        // Partial ("little payment") recovery of 6000 -> clears adv1 (5000) + 1000 of adv2
+        $payroll1 = $this->postJson('/api/payroll', [
+            'referrer_id' => $data['rep']->id,
+            'pay_period' => '2026-11',
+            'basic_salary' => 45000,
+            'advance_recovery' => 6000,
+        ])->assertCreated()
+            ->assertJsonPath('data.advance_recovery', 6000)
+            ->assertJsonPath('data.net_payable', 39000)
+            ->json('data.id');
+
+        $this->getJson('/api/rep-advances?referrer_id='.$data['rep']->id)
+            ->assertOk()
+            ->assertJsonPath('data.0.status', 'PARTIAL')
+            ->assertJsonPath('data.0.remaining_amount', 2000)
+            ->assertJsonPath('data.1.status', 'RECOVERED')
+            ->assertJsonPath('data.1.remaining_amount', 0);
+
+        // Cannot delete partially recovered advance
+        $this->deleteJson('/api/rep-advances/'.$adv2)->assertUnprocessable();
+
+        // Recover remaining 2000 (full balance) next month
+        $payroll2 = $this->postJson('/api/payroll', [
+            'referrer_id' => $data['rep']->id,
+            'pay_period' => '2026-12',
+            'basic_salary' => 45000,
+            'advance_recovery' => 2000,
+        ])->assertCreated()
+            ->assertJsonPath('data.net_payable', 43000)
+            ->json('data.id');
+
+        $this->getJson('/api/rep-advances?referrer_id='.$data['rep']->id)
+            ->assertOk()
+            ->assertJsonPath('data.0.status', 'RECOVERED')
+            ->assertJsonPath('data.0.remaining_amount', 0);
+
+        // Deleting DRAFT payroll2 reverses the 2000 recovery back to PARTIAL
+        $this->deleteJson('/api/payroll/'.$payroll2)->assertOk();
+        $this->getJson('/api/rep-advances?referrer_id='.$data['rep']->id)
+            ->assertOk()
+            ->assertJsonPath('data.0.status', 'PARTIAL')
+            ->assertJsonPath('data.0.remaining_amount', 2000);
+
+        // Deleting DRAFT payroll1 restores both advances cleanly
+        $this->deleteJson('/api/payroll/'.$payroll1)->assertOk();
+        $this->deleteJson('/api/rep-advances/'.$adv1)->assertOk();
+    }
+
 }
