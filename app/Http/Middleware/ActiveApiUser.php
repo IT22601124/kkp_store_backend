@@ -36,7 +36,7 @@ class ActiveApiUser
                 'ShopController' => ['index', 'show', 'store', 'update', 'destroy', 'settleCredit'],
                 'ShopCreditLimitRequestController' => ['index', 'store'],
                 'SaleController' => ['index', 'show', 'store'],
-                'v1\\MobileSaleController' => ['index', 'show', 'store', 'getTodaySales', 'getShopCreditSales', 'getDailySettlementSheet', 'getDailySettlementHistory', 'storeDailySettlementSheet'],
+                'v1\\MobileSaleController' => ['index', 'show', 'store', 'getTodaySales', 'getShopCreditSales', 'getDailySettlementSheet', 'getDailySettlementHistory', 'storeDailySettlementSheet', 'storeCashDeposit', 'destroyCashDeposit'],
                 'StockRequestController' => ['index', 'show', 'store'],
                 'RepStockController' => ['index', 'show', 'getByRep'],
                 'StockController' => ['fetchStockByBranch'],

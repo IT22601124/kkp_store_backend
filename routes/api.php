@@ -202,6 +202,8 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveApiUser::class])->
     Route::apiResource('grn', GrnController::class);
 
     // Sales & Sales Items Routes
+    Route::post('/v1/mobile/cash-deposits', [MobileSaleController::class, 'storeCashDeposit']);
+    Route::delete('/v1/mobile/cash-deposits/{id}', [MobileSaleController::class, 'destroyCashDeposit'])->whereNumber('id');
     Route::get('/v1/mobile/daily-settlement/history', [MobileSaleController::class, 'getDailySettlementHistory']);
     Route::get('/v1/mobile/daily-settlement', [MobileSaleController::class, 'getDailySettlementSheet']);
     Route::post('/v1/mobile/daily-settlement', [MobileSaleController::class, 'storeDailySettlementSheet']);

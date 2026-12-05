@@ -309,4 +309,168 @@ class MobileIntegrationTest extends TestCase
         $this->assertEquals(150, $data['shop']->fresh()->current_credit_balance);
         $this->assertDatabaseCount('sale_payments', 1);
     }
+
+    public function test_rep_can_transfer_cash_in_hand_to_bank_before_submitting_settlement_sheet_without_double_counting(): void
+    {
+        $data = $this->fixture();
+        $branch = $data['branch'];
+        $bank = BankAccount::create([
+            'branch_id' => $branch->id,
+            'bank_name' => 'BOC Branch',
+            'account_name' => 'Branch Main',
+            'account_number' => 'BOC-777',
+            'currency' => 'LKR',
+            'is_active' => true,
+            'current_balance' => 1000,
+        ]);
+
+        // Rep completes a LKR 200 CASH sale today
+        $this->postJson('/api/v1/sales', $this->payload($data, [
+            'payment_type' => 'CASH',
+            'paid_amount' => 200,
+        ]))->assertCreated();
+
+        $today = now()->format('Y-m-d');
+
+        // Over-depositing beyond cash in hand (200) must fail
+        $this->postJson('/api/v1/mobile/cash-deposits', [
+            'bank_account_id' => $bank->id,
+            'amount' => 250,
+            'date' => $today,
+        ])->assertUnprocessable()->assertJsonValidationErrors('amount');
+
+        // Rep deposits LKR 120 of cash in hand into bank before submitting settlement sheet
+        $requestKey = (string) \Illuminate\Support\Str::uuid();
+        $depositRes = $this->postJson('/api/v1/mobile/cash-deposits', [
+            'request_key' => $requestKey,
+            'bank_account_id' => $bank->id,
+            'amount' => 120,
+            'date' => $today,
+            'slip_reference' => 'CDM-1001',
+            'notes' => 'Evening cash deposit at CDM',
+        ])->assertCreated()
+            ->assertJsonPath('data.total_cash_deposited_to_bank', 120)
+            ->assertJsonPath('data.remaining_cash_in_hand', 80);
+
+        $depositId = $depositRes->json('data.deposit.id');
+
+        // Idempotent retry must not double-credit bank account
+        $this->postJson('/api/v1/mobile/cash-deposits', [
+            'request_key' => $requestKey,
+            'bank_account_id' => $bank->id,
+            'amount' => 120,
+            'date' => $today,
+            'slip_reference' => 'CDM-1001',
+        ])->assertCreated();
+
+        $this->assertDatabaseCount('dsr_bank_deposits', 1);
+        $this->assertEquals(1120.0, (float) $bank->fresh()->current_balance);
+
+        // Live settlement preview must show deposit and remaining cash in hand
+        $this->getJson('/api/v1/mobile/daily-settlement?live=true&date='.$today)
+            ->assertOk()
+            ->assertJsonPath('data.total_cash_collected', 200)
+            ->assertJsonPath('data.total_cash_deposited_to_bank', 120)
+            ->assertJsonPath('data.remaining_cash_in_hand', 80)
+            ->assertJsonCount(1, 'data.bank_deposits');
+
+        // Now rep submits daily settlement sheet (without re-sending bank_deposits array)
+        $settlementRes = $this->postJson('/api/v1/mobile/daily-settlement', [
+            'date' => $today,
+        ])->assertCreated();
+
+        $settlementId = $settlementRes->json('data.id');
+        $this->assertDatabaseHas('dsr_bank_deposits', [
+            'id' => $depositId,
+            'daily_settlement_id' => $settlementId,
+            'branch_id' => $branch->id,
+        ]);
+        // Bank balance must remain 1120 (not double-credited on settlement submission)
+        $this->assertEquals(1120.0, (float) $bank->fresh()->current_balance);
+
+        // Agent checks Cash & Bank summary: Bank = 1120, Branch Cash in Hand = 80 (Total = 1200 conserved)
+        $agent = User::factory()->create(['role' => 'AGENT']);
+        Sanctum::actingAs($agent);
+        $this->getJson('/api/v1/bank-accounts-summary')
+            ->assertOk()
+            ->assertJsonPath('data.total_balance', 1120)
+            ->assertJsonPath('data.current_cash_in_hand_by_branch.'.$branch->id, 80)
+            ->assertJsonPath('data.branch_summary.0.cash_deposited_to_bank', 120)
+            ->assertJsonPath('data.branch_summary.0.current_cash_in_hand', 80);
+
+        // If admin rejects the bank deposit, bank reverts to 1000 and cash in hand returns to 200
+        $this->postJson('/api/v1/bank-deposits/'.$depositId.'/status', [
+            'status' => 'REJECTED',
+            'notes' => 'Unclear slip',
+        ])->assertOk();
+
+        $this->assertEquals(1000.0, (float) $bank->fresh()->current_balance);
+        $this->getJson('/api/v1/bank-accounts-summary')
+            ->assertOk()
+            ->assertJsonPath('data.current_cash_in_hand_by_branch.'.$branch->id, 200)
+            ->assertJsonPath('data.branch_summary.0.cash_deposited_to_bank', 0);
+    }
+
+    public function test_rep_can_remove_unreviewed_cash_deposit_before_approval_and_cannot_remove_verified_or_approved(): void
+    {
+        $data = $this->fixture();
+        $bank = BankAccount::create([
+            'branch_id' => $data['branch']->id,
+            'bank_name' => 'Commercial Bank',
+            'account_name' => 'Main',
+            'account_number' => 'COM-888',
+            'currency' => 'LKR',
+            'is_active' => true,
+            'current_balance' => 500,
+        ]);
+
+        $this->postJson('/api/v1/sales', $this->payload($data, [
+            'payment_type' => 'CASH',
+            'paid_amount' => 200,
+        ]))->assertCreated();
+
+        $today = now()->format('Y-m-d');
+
+        // Deposit 100 then delete before review
+        $firstId = $this->postJson('/api/v1/mobile/cash-deposits', [
+            'bank_account_id' => $bank->id,
+            'amount' => 100,
+            'date' => $today,
+        ])->assertCreated()->json('data.deposit.id');
+
+        $this->assertEquals(600.0, (float) $bank->fresh()->current_balance);
+
+        $this->deleteJson('/api/v1/mobile/cash-deposits/'.$firstId)
+            ->assertOk()
+            ->assertJsonPath('data.total_cash_deposited_to_bank', 0)
+            ->assertJsonPath('data.remaining_cash_in_hand', 200);
+
+        $this->assertEquals(500.0, (float) $bank->fresh()->current_balance);
+        $this->assertDatabaseCount('dsr_bank_deposits', 0);
+
+        // Deposit 100 again; once verified by admin, rep cannot delete it
+        $secondId = $this->postJson('/api/v1/mobile/cash-deposits', [
+            'bank_account_id' => $bank->id,
+            'amount' => 100,
+            'date' => $today,
+        ])->assertCreated()->json('data.deposit.id');
+
+        $agent = User::factory()->create(['role' => 'AGENT']);
+        Sanctum::actingAs($agent);
+        $this->postJson('/api/v1/bank-deposits/'.$secondId.'/status', ['status' => 'VERIFIED'])->assertOk();
+
+        Sanctum::actingAs($data['rep']);
+        $this->deleteJson('/api/v1/mobile/cash-deposits/'.$secondId)->assertUnprocessable();
+
+        // Once settlement is approved, rep cannot add new cash deposits for that day
+        $settlementId = $this->postJson('/api/v1/mobile/daily-settlement', ['date' => $today])
+            ->assertCreated()->json('data.id');
+        DailySettlement::whereKey($settlementId)->update(['status' => 'APPROVED']);
+
+        $this->postJson('/api/v1/mobile/cash-deposits', [
+            'bank_account_id' => $bank->id,
+            'amount' => 50,
+            'date' => $today,
+        ])->assertUnprocessable();
+    }
 }

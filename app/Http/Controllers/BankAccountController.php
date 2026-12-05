@@ -566,16 +566,11 @@ class BankAccountController extends Controller
             }
 
             $cashDepositedByBranch = [];
-            $safeDeposits = DsrBankDeposit::with(['bankAccount:id,branch_id', 'rep:id,role'])
+            $cashDeposits = DsrBankDeposit::with(['bankAccount:id,branch_id', 'rep.dsrProfile:user_id,branch_id'])
                 ->where('status', '!=', 'REJECTED')
-                ->whereNull('daily_settlement_id')
-                ->whereNull('dsr_trip_id')
                 ->get(['id', 'bank_account_id', 'branch_id', 'rep_id', 'amount']);
-            foreach ($safeDeposits as $deposit) {
-                if ($deposit->rep && $deposit->rep->role === 'DSR_REP') {
-                    continue;
-                }
-                $depBranchId = (int) ($deposit->branch_id ?: $deposit->bankAccount?->branch_id ?: 0);
+            foreach ($cashDeposits as $deposit) {
+                $depBranchId = (int) ($deposit->branch_id ?: $deposit->rep?->dsrProfile?->branch_id ?: $deposit->bankAccount?->branch_id ?: 0);
                 if ($scopedBranchIds !== null && !in_array($depBranchId, $scopedBranchIds, true)) {
                     continue;
                 }
