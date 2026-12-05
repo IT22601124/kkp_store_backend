@@ -348,6 +348,8 @@ class MobileSaleController extends Controller
                         'cash_counted' => $request->input('cash_counted'),
                         'total_credit_collected' => $request->input('total_credit_collected', 0),
                         'status' => 'SUBMITTED',
+                        'audited_by' => null,
+                        'audited_at' => null,
                         'entry_source' => $manualEntry ? 'MANUAL' : 'MOBILE',
                         'submitted_at' => now(),
                     ]);
@@ -365,6 +367,8 @@ class MobileSaleController extends Controller
                         'total_credit_issued' => $request->input('total_credit_issued', 0),
                         'ending_shop_credit' => $request->input('ending_shop_credit', 0),
                         'status' => 'SUBMITTED',
+                        'audited_by' => null,
+                        'audited_at' => null,
                         'entry_source' => $manualEntry ? 'MANUAL' : 'MOBILE',
                         'notes' => $request->input('notes'),
                         'cash_counted' => $request->input('cash_counted'),
@@ -439,7 +443,7 @@ class MobileSaleController extends Controller
                     }
                 }
 
-                return $settlementRecord->load(['items', 'rep', 'dsrTrip', 'bankDeposits.bankAccount']);
+                return $settlementRecord->load(['items', 'rep', 'dsrTrip', 'bankDeposits.bankAccount', 'auditor:id,name,role']);
             });
 
             return $this->successResponse($settlement, 'Daily settlement sheet submitted and saved to database successfully', 201);
@@ -460,7 +464,7 @@ class MobileSaleController extends Controller
             'status' => 'nullable|string|in:SUBMITTED,APPROVED,REJECTED,PENDING',
         ]);
 
-        $query = DailySettlement::with(['items.item', 'dsrTrip', 'bankDeposits.bankAccount'])
+        $query = DailySettlement::with(['items.item', 'dsrTrip', 'bankDeposits.bankAccount', 'auditor:id,name,role'])
             ->where('rep_id', $request->user()->id);
 
         if (!empty($filters['date'])) {
@@ -497,7 +501,7 @@ class MobileSaleController extends Controller
         abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN']), 403);
         try {
             $scopedBranchIds = BranchScope::branchIds($request->user());
-            $query = DailySettlement::with(['items.item', 'rep.dsrProfile', 'dsrTrip.route', 'bankDeposits.bankAccount'])
+            $query = DailySettlement::with(['items.item', 'rep.dsrProfile', 'dsrTrip.route', 'bankDeposits.bankAccount', 'auditor:id,name,role'])
                 ->when($scopedBranchIds !== null, fn ($q) => $q->whereHas('rep.dsrProfile', fn ($pq) => $pq->whereIn('branch_id', $scopedBranchIds)));
 
             if ($request->has('rep_id')) {
@@ -540,7 +544,7 @@ class MobileSaleController extends Controller
     {
         abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN']), 403);
         try {
-            $settlement = DailySettlement::with(['items.item', 'rep.dsrProfile', 'dsrTrip', 'bankDeposits.bankAccount'])->find($id);
+            $settlement = DailySettlement::with(['items.item', 'rep.dsrProfile', 'dsrTrip', 'bankDeposits.bankAccount', 'auditor:id,name,role'])->find($id);
 
             if (!$settlement) {
                 return $this->errorResponse('Daily settlement record not found', 404);
@@ -558,14 +562,25 @@ class MobileSaleController extends Controller
 
             [$settlement, $deliveryIds] = DB::transaction(function () use ($request, $settlement) {
                 User::whereKey($settlement->rep_id)->lockForUpdate()->first();
-                $settlement->refresh();
+                $settlement->refresh()->load('auditor:id,name,role');
                 $previousStatus = $settlement->status;
                 $nextStatus = $request->input('status');
+                $actor = $request->user();
                 $deliveryIds = [];
+                $isAgentSignOffOnBranchApproved =
+                    $previousStatus === 'APPROVED'
+                    && $nextStatus === 'APPROVED'
+                    && $actor->isGlobalAdmin()
+                    && $settlement->auditor?->role === 'BRANCH_ADMIN';
 
-                if ($previousStatus !== $nextStatus) {
-                    $settlement->audited_by = $request->user()->id;
-                    $settlement->audited_at = now();
+                if (in_array($nextStatus, ['APPROVED', 'REJECTED'], true)) {
+                    if ($previousStatus !== $nextStatus || !$settlement->audited_by || $isAgentSignOffOnBranchApproved) {
+                        $settlement->audited_by = $actor->id;
+                        $settlement->audited_at = now();
+                    }
+                } elseif ($previousStatus !== $nextStatus) {
+                    $settlement->audited_by = null;
+                    $settlement->audited_at = null;
                 }
                 $settlement->status = $nextStatus;
                 if ($request->filled('notes')) {
@@ -627,6 +642,8 @@ class MobileSaleController extends Controller
                 // separately running database queue worker.
                 SendRepBroadcastNotification::dispatchSync($deliveryId);
             }
+
+            $settlement->load('auditor:id,name,role');
 
             return $this->successResponse($settlement, 'Daily settlement status updated successfully');
         } catch (\Illuminate\Validation\ValidationException | \Illuminate\Database\Eloquent\ModelNotFoundException | \Symfony\Component\HttpKernel\Exception\HttpException $th) {

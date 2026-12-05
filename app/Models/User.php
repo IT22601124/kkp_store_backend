@@ -28,6 +28,7 @@ class User extends Authenticatable
         'routes',
         'shops-routes',
         'cash-bank',
+        'expenses',
         'targets',
         'payroll',
         'reports',

@@ -28,7 +28,12 @@ class SalaryPayroll extends Model
         'adjustments',
         'commission_breakdown',
         'payment_date',
-        'payment_status'
+        'payment_status',
+        'payment_method',
+        'payment_branch_id',
+        'bank_account_id',
+        'payment_reference',
+        'payment_notes',
     ];
 
     protected $casts = [
@@ -40,6 +45,16 @@ class SalaryPayroll extends Model
     public function referrer()
     {
         return $this->belongsTo(User::class, 'referrer_id');
+    }
+
+    public function paymentBranch()
+    {
+        return $this->belongsTo(Branch::class, 'payment_branch_id');
+    }
+
+    public function bankAccount()
+    {
+        return $this->belongsTo(BankAccount::class, 'bank_account_id');
     }
 
     public function advanceRecoveries()

@@ -8,6 +8,8 @@ use App\Models\Branch;
 use App\Models\DailySettlement;
 use App\Models\DsrBankDeposit;
 use App\Models\DsrTrip;
+use App\Models\Expense;
+use App\Models\SalaryPayroll;
 use App\Models\Sale;
 use App\Models\SalePayment;
 use App\Services\BranchScope;
@@ -581,6 +583,30 @@ class BankAccountController extends Controller
                 $cashDepositedByBranch[$branchKey] = ($cashDepositedByBranch[$branchKey] ?? 0.0) + (float) $deposit->amount;
             }
 
+            $expenseCashByBranch = [];
+            $cashExpenses = Expense::where('payment_method', 'CASH')
+                ->when($scopedBranchIds !== null, fn ($q) => $q->whereIn('branch_id', $scopedBranchIds))
+                ->get(['id', 'branch_id', 'amount']);
+            foreach ($cashExpenses as $expense) {
+                $expBranchId = (int) ($expense->branch_id ?: 0);
+                $branchKey = (string) ($expBranchId ?: 'unassigned');
+                $expenseCashByBranch[$branchKey] = round(($expenseCashByBranch[$branchKey] ?? 0.0) + (float) $expense->amount, 2);
+            }
+
+            $payrollCashByBranch = [];
+            $cashPayrolls = SalaryPayroll::with('referrer.dsrProfile:id,user_id,branch_id')
+                ->where('payment_status', 'DISBURSED')
+                ->where('payment_method', 'CASH')
+                ->get(['id', 'referrer_id', 'payment_branch_id', 'net_payable']);
+            foreach ($cashPayrolls as $cashPayroll) {
+                $payBranchId = (int) ($cashPayroll->payment_branch_id ?: $cashPayroll->referrer?->dsrProfile?->branch_id ?: 0);
+                if ($scopedBranchIds !== null && !in_array($payBranchId, $scopedBranchIds, true)) {
+                    continue;
+                }
+                $branchKey = (string) ($payBranchId ?: 'unassigned');
+                $payrollCashByBranch[$branchKey] = round(($payrollCashByBranch[$branchKey] ?? 0.0) + (float) $cashPayroll->net_payable, 2);
+            }
+
             $currentCashByBranch = [];
             $branchSummary = $branches->map(function ($branch) use (
                 $accounts,
@@ -588,6 +614,8 @@ class BankAccountController extends Controller
                 $cashSalesByBranch,
                 $creditCashByBranch,
                 $cashDepositedByBranch,
+                $expenseCashByBranch,
+                $payrollCashByBranch,
                 &$currentCashByBranch
             ) {
                 $branchAccounts = $accounts->where('branch_id', $branch->id);
@@ -597,7 +625,9 @@ class BankAccountController extends Controller
                 $creditCash = round((float) ($creditCashByBranch[$key] ?? 0), 2);
                 $grnCash = round((float) ($grnCashByBranch->get($key) ?? 0), 2);
                 $depositedToBank = round((float) ($cashDepositedByBranch[$key] ?? 0), 2);
-                $cashInHand = round($openingCash + $cashSales + $creditCash - $grnCash - $depositedToBank, 2);
+                $expenseCash = round((float) ($expenseCashByBranch[$key] ?? 0), 2);
+                $payrollCash = round((float) ($payrollCashByBranch[$key] ?? 0), 2);
+                $cashInHand = round($openingCash + $cashSales + $creditCash - $grnCash - $depositedToBank - $expenseCash - $payrollCash, 2);
                 $currentCashByBranch[$key] = $cashInHand;
 
                 return [
@@ -611,6 +641,8 @@ class BankAccountController extends Controller
                     'credit_cash_collected'  => $creditCash,
                     'grn_cash_payments'      => $grnCash,
                     'cash_deposited_to_bank' => $depositedToBank,
+                    'expense_cash_payments'  => $expenseCash,
+                    'payroll_cash_payments'  => $payrollCash,
                     'current_cash_in_hand'   => $cashInHand,
                 ];
             })->values();
@@ -618,7 +650,9 @@ class BankAccountController extends Controller
             $unassignedCashInHand = round(
                 (float) ($cashSalesByBranch['unassigned'] ?? 0)
                 + (float) ($creditCashByBranch['unassigned'] ?? 0)
-                - (float) ($cashDepositedByBranch['unassigned'] ?? 0),
+                - (float) ($cashDepositedByBranch['unassigned'] ?? 0)
+                - (float) ($expenseCashByBranch['unassigned'] ?? 0)
+                - (float) ($payrollCashByBranch['unassigned'] ?? 0),
                 2
             );
             $totalCashInHand = round(collect($currentCashByBranch)->sum() + $unassignedCashInHand, 2);
@@ -654,6 +688,10 @@ class BankAccountController extends Controller
                 'total_balance'                  => $totalBalance,
                 'grn_cash_payments'              => (float) $grnCashByBranch->sum(),
                 'grn_cash_payments_by_branch'    => $grnCashByBranch->toArray(),
+                'expense_cash_payments'          => round((float) array_sum($expenseCashByBranch), 2),
+                'expense_cash_payments_by_branch'=> $expenseCashByBranch,
+                'payroll_cash_payments'          => round((float) array_sum($payrollCashByBranch), 2),
+                'payroll_cash_payments_by_branch'=> $payrollCashByBranch,
                 'current_cash_in_hand'           => $totalCashInHand,
                 'current_cash_in_hand_by_branch' => $currentCashByBranch,
                 'unassigned_cash_in_hand'        => $unassignedCashInHand,

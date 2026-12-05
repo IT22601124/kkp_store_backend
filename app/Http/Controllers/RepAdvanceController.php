@@ -10,19 +10,24 @@ use Illuminate\Validation\ValidationException;
 
 class RepAdvanceController extends Controller
 {
+    private const STAFF_RELATIONS = [
+        'referrer:id,name,phone,secondary_phone,role,branch_id',
+        'referrer.dsrProfile:id,user_id,rep_code,branch_id',
+        'referrer.branches:id,name,code',
+        'branch:id,name,code',
+        'issuer:id,name',
+    ];
+
     public function index(Request $request)
     {
         $scopedBranchIds = BranchScope::branchIds($request->user());
-        $query = RepAdvance::with([
-            'referrer:id,name,phone',
-            'referrer.dsrProfile:id,user_id,rep_code,branch_id',
-            'branch:id,name,code',
-            'issuer:id,name',
-        ])
-            ->when($scopedBranchIds !== null, fn ($q) => $q->where(function ($sub) use ($scopedBranchIds) {
-                $sub->whereIn('branch_id', $scopedBranchIds)
-                    ->orWhereHas('referrer.dsrProfile', fn ($pq) => $pq->whereIn('branch_id', $scopedBranchIds));
-            }))
+        $query = RepAdvance::with(self::STAFF_RELATIONS)
+            ->when($scopedBranchIds !== null, fn ($q) => $q
+                ->whereHas('referrer', fn ($uq) => $uq->where('role', 'DSR_REP'))
+                ->where(function ($sub) use ($scopedBranchIds) {
+                    $sub->whereIn('branch_id', $scopedBranchIds)
+                        ->orWhereHas('referrer.dsrProfile', fn ($pq) => $pq->whereIn('branch_id', $scopedBranchIds));
+                }))
             ->orderByDesc('advance_date')
             ->orderByDesc('id');
 
@@ -46,15 +51,21 @@ class RepAdvanceController extends Controller
             'description' => 'nullable|string|max:500',
         ]);
 
-        $rep = User::with('dsrProfile')->findOrFail((int) $data['referrer_id']);
-        if ($rep->role !== 'DSR_REP') {
-            throw ValidationException::withMessages(['referrer_id' => 'Select a valid sales representative.']);
+        $target = User::with(['dsrProfile', 'branches'])->findOrFail((int) $data['referrer_id']);
+        if (!in_array($target->role, ['DSR_REP', 'BRANCH_ADMIN'], true)) {
+            throw ValidationException::withMessages(['referrer_id' => 'Select a valid sales representative or branch admin.']);
         }
-        BranchScope::ensureRep($request->user(), $rep->id);
+        if ($target->role === 'BRANCH_ADMIN') {
+            BranchScope::requireGlobalAdmin($request->user(), 'Only central administrators can issue salary advances to branch admins.');
+            $branchId = $target->assignedBranchIds()[0] ?? $target->branch_id;
+        } else {
+            BranchScope::ensureRep($request->user(), $target->id);
+            $branchId = $target->dsrProfile?->branch_id;
+        }
 
         $advance = RepAdvance::create([
-            'referrer_id' => $rep->id,
-            'branch_id' => $rep->dsrProfile?->branch_id,
+            'referrer_id' => $target->id,
+            'branch_id' => $branchId,
             'advance_date' => $data['advance_date'] ?? now()->toDateString(),
             'amount' => round((float) $data['amount'], 2),
             'recovered_amount' => 0,
@@ -67,19 +78,18 @@ class RepAdvanceController extends Controller
 
         return response()->json([
             'success' => true,
-            'data' => $advance->load([
-                'referrer:id,name,phone',
-                'referrer.dsrProfile:id,user_id,rep_code,branch_id',
-                'branch:id,name,code',
-                'issuer:id,name',
-            ]),
+            'data' => $advance->load(self::STAFF_RELATIONS),
         ], 201);
     }
 
     public function destroy(Request $request, int $id)
     {
-        $advance = RepAdvance::with('referrer.dsrProfile')->findOrFail($id);
-        BranchScope::ensureBranch($request->user(), $advance->branch_id ?? $advance->referrer?->dsrProfile?->branch_id);
+        $advance = RepAdvance::with(['referrer.dsrProfile', 'referrer.branches'])->findOrFail($id);
+        if ($advance->referrer?->role === 'BRANCH_ADMIN') {
+            BranchScope::requireGlobalAdmin($request->user(), 'Only central administrators can delete branch admin salary advances.');
+        } else {
+            BranchScope::ensureBranch($request->user(), $advance->branch_id ?? $advance->referrer?->dsrProfile?->branch_id);
+        }
 
         if ((float) $advance->recovered_amount > 0) {
             throw ValidationException::withMessages([

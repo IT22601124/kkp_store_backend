@@ -68,11 +68,12 @@ class ActiveApiUser
             'TargetController' => ['read' => ['targets', 'reports'], 'write' => ['targets']],
             'GrnController' => ['read' => ['grn', 'reports'], 'write' => ['grn']],
             'BankAccountController' => [
-                'read' => ['cash-bank', 'grn', 'cash-sheet', 'reports'],
+                'read' => ['cash-bank', 'expenses', 'payroll', 'grn', 'cash-sheet', 'reports'],
                 'write' => ['cash-bank'],
             ],
             'BankLedgerController' => ['read' => ['cash-bank', 'dsr-audit', 'reports'], 'write' => ['cash-bank', 'dsr-audit']],
             'BankTransferController' => ['read' => ['cash-bank', 'dsr-audit', 'reports'], 'write' => ['cash-bank', 'dsr-audit']],
+            'ExpenseController' => ['read' => ['expenses', 'cash-bank', 'reports'], 'write' => ['expenses']],
             'BranchStockTransferController' => ['read' => ['stock-transfers', 'dashboard', 'reports'], 'write' => ['stock-transfers']],
             'StockTransferController' => ['read' => ['stock-transfers', 'dashboard', 'reports', 'targets'], 'write' => ['stock-transfers']],
             'StockAdjustmentController' => ['read' => ['stock-transfers', 'reports'], 'write' => ['stock-transfers']],

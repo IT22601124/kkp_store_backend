@@ -1347,4 +1347,326 @@ class WebWorkflowTest extends TestCase
         $this->deleteJson('/api/rep-advances/'.$adv1)->assertOk();
     }
 
+    public function test_expenses_deduct_branch_cash_and_bank_balances_and_reverse_on_edit_or_delete(): void
+    {
+        $data = $this->fixture();
+        $branch = $data['branch'];
+        $branch->update(['opening_cash_in_hand' => 10000]);
+        $bank = $this->account('EXP-BANK', 5000);
+
+        // 1. CASH expense reduces branch current cash in hand
+        $cashExpId = $this->postJson('/api/expenses', [
+            'branch_id' => $branch->id,
+            'category' => 'UTILITIES',
+            'title' => 'Branch Electricity',
+            'payment_method' => 'CASH',
+            'amount' => 1250.50,
+            'reference_no' => 'BILL-101',
+        ])->assertCreated()
+            ->assertJsonPath('data.payment_method', 'CASH')
+            ->json('data.id');
+
+        $this->getJson('/api/v1/bank-accounts-summary')
+            ->assertOk()
+            ->assertJsonPath('data.expense_cash_payments_by_branch.'.$branch->id, 1250.5)
+            ->assertJsonPath('data.current_cash_in_hand_by_branch.'.$branch->id, 8749.5);
+
+        // 2. BANK expense deducts bank balance and idempotent retry returns the same record
+        $reqKey = (string) Str::uuid();
+        $bankExpId = $this->postJson('/api/expenses', [
+            'request_key' => $reqKey,
+            'branch_id' => $branch->id,
+            'category' => 'RENT',
+            'title' => 'Hub Monthly Rent',
+            'payment_method' => 'BANK',
+            'bank_account_id' => $bank->id,
+            'amount' => 2000,
+        ])->assertCreated()->json('data.id');
+
+        $this->postJson('/api/expenses', [
+            'request_key' => $reqKey,
+            'branch_id' => $branch->id,
+            'category' => 'RENT',
+            'title' => 'Hub Monthly Rent',
+            'payment_method' => 'BANK',
+            'bank_account_id' => $bank->id,
+            'amount' => 2000,
+        ])->assertCreated()->assertJsonPath('data.id', $bankExpId);
+        $this->assertEquals(3000, $bank->fresh()->current_balance);
+
+        // 3. OTHER expense does not touch cash or bank
+        $this->postJson('/api/expenses', [
+            'branch_id' => $branch->id,
+            'category' => 'MISC',
+            'title' => 'Director Petty Card',
+            'payment_method' => 'OTHER',
+            'amount' => 450,
+        ])->assertCreated();
+
+        // 4. Editing CASH -> BANK and deleting reverses bank & cash cleanly
+        $this->putJson('/api/expenses/'.$cashExpId, [
+            'payment_method' => 'BANK',
+            'bank_account_id' => $bank->id,
+            'amount' => 1000,
+        ])->assertOk();
+        $this->assertEquals(2000, $bank->fresh()->current_balance);
+        $this->getJson('/api/v1/bank-accounts-summary')
+            ->assertOk()
+            ->assertJsonPath('data.current_cash_in_hand_by_branch.'.$branch->id, 10000);
+
+        $this->deleteJson('/api/expenses/'.$bankExpId)->assertOk();
+        $this->assertEquals(4000, $bank->fresh()->current_balance);
+    }
+
+    public function test_branch_admin_payroll_and_advances_work_and_remain_isolated_from_branch_admins(): void
+    {
+        $data = $this->fixture();
+        $branch = $data['branch'];
+
+        $adminData = $this->postJson('/api/v1/branch-admins', [
+            'name' => 'Kandy Branch Admin',
+            'phone' => '0774443322',
+            'password' => 'secret123',
+            'branch_ids' => [$branch->id],
+            'permissions' => ['dashboard', 'payroll'],
+        ])->assertCreated()->json('data');
+
+        $adminId = (int) $adminData['id'];
+
+        // Central agent can issue salary advance to branch admin
+        $advance = $this->postJson('/api/rep-advances', [
+            'referrer_id' => $adminId,
+            'advance_date' => '2026-12-02',
+            'amount' => 10000,
+            'description' => 'Festival advance',
+        ])->assertCreated()
+            ->assertJsonPath('data.referrer_id', $adminId)
+            ->assertJsonPath('data.referrer.role', 'BRANCH_ADMIN')
+            ->assertJsonPath('data.branch_id', $branch->id)
+            ->json('data');
+
+        // Central agent can generate payroll for branch admin with partial advance recovery
+        $payroll = $this->postJson('/api/payroll', [
+            'referrer_id' => $adminId,
+            'pay_period' => '2026-12',
+            'basic_salary' => 75000,
+            'bike_allowance' => 0,
+            'fuel_allowance' => 5000,
+            'earned_commission' => 0,
+            'advance_recovery' => 4000,
+            'adjustments' => [
+                ['type' => 'INCREASE', 'description' => 'Branch Target Bonus', 'amount' => 5000],
+            ],
+        ])->assertCreated()
+            ->assertJsonPath('data.referrer_id', $adminId)
+            ->assertJsonPath('data.referrer.role', 'BRANCH_ADMIN')
+            ->assertJsonPath('data.net_payable', 81000)
+            ->json('data');
+
+        $this->assertDatabaseHas('rep_advances', [
+            'id' => $advance['id'],
+            'recovered_amount' => 4000,
+            'status' => 'PARTIAL',
+        ]);
+
+        // Logged-in Branch Admin cannot view or modify Branch Admin payrolls/advances
+        Sanctum::actingAs(User::findOrFail($adminId));
+
+        $payrollIds = collect($this->getJson('/api/payroll')->assertOk()->json('data'))->pluck('id')->all();
+        $this->assertNotContains($payroll['id'], $payrollIds);
+
+        $advanceIds = collect($this->getJson('/api/rep-advances')->assertOk()->json('data'))->pluck('id')->all();
+        $this->assertNotContains($advance['id'], $advanceIds);
+
+        $this->postJson('/api/payroll', [
+            'referrer_id' => $adminId,
+            'pay_period' => '2027-01',
+            'basic_salary' => 90000,
+        ])->assertForbidden();
+
+        $this->putJson('/api/payroll/'.$payroll['id'], [
+            'payment_status' => 'APPROVED',
+        ])->assertForbidden();
+
+        $this->postJson('/api/rep-advances', [
+            'referrer_id' => $adminId,
+            'amount' => 2000,
+        ])->assertForbidden();
+    }
+
+    public function test_payroll_disbursement_deducts_cash_or_bank_or_other(): void
+    {
+        $data = $this->fixture();
+        $branch = $data['branch'];
+        $branch->update(['opening_cash_in_hand' => 50000]);
+        $bank = $this->account('SAL-BANK', 30000);
+
+        $adminId = (int) $this->postJson('/api/v1/branch-admins', [
+            'name' => 'Galle Branch Admin',
+            'phone' => '0779998877',
+            'password' => 'secret123',
+            'branch_ids' => [$branch->id],
+        ])->assertCreated()->json('data.id');
+
+        // 1. CASH disbursement reduces branch cash in hand
+        $pCashId = $this->postJson('/api/payroll', [
+            'referrer_id' => $data['rep']->id,
+            'pay_period' => '2026-12',
+            'basic_salary' => 15000,
+        ])->assertCreated()->json('data.id');
+        $this->putJson('/api/payroll/'.$pCashId, ['payment_status' => 'APPROVED'])->assertOk();
+        $this->putJson('/api/payroll/'.$pCashId, [
+            'payment_status' => 'DISBURSED',
+            'payment_method' => 'CASH',
+            'payment_branch_id' => $branch->id,
+            'payment_reference' => 'CSH-001',
+        ])->assertOk()
+            ->assertJsonPath('data.payment_method', 'CASH')
+            ->assertJsonPath('data.payment_branch_id', $branch->id);
+
+        $this->getJson('/api/v1/bank-accounts-summary')
+            ->assertOk()
+            ->assertJsonPath('data.payroll_cash_payments_by_branch.'.$branch->id, 15000)
+            ->assertJsonPath('data.current_cash_in_hand_by_branch.'.$branch->id, 35000);
+
+        // 2. BANK disbursement deducts selected bank account balance and rejects insufficient funds
+        $pTooBigId = $this->postJson('/api/payroll', [
+            'referrer_id' => $data['rep']->id,
+            'pay_period' => '2027-01',
+            'basic_salary' => 45000,
+        ])->assertCreated()->json('data.id');
+        $this->putJson('/api/payroll/'.$pTooBigId, ['payment_status' => 'APPROVED'])->assertOk();
+        $this->putJson('/api/payroll/'.$pTooBigId, [
+            'payment_status' => 'DISBURSED',
+            'payment_method' => 'BANK',
+            'bank_account_id' => $bank->id,
+        ])->assertUnprocessable()->assertJsonValidationErrors('bank_account_id');
+        $this->assertEquals(30000, $bank->fresh()->current_balance);
+
+        $pBankId = $this->postJson('/api/payroll', [
+            'referrer_id' => $adminId,
+            'pay_period' => '2026-12',
+            'basic_salary' => 20000,
+        ])->assertCreated()->json('data.id');
+        $this->putJson('/api/payroll/'.$pBankId, ['payment_status' => 'APPROVED'])->assertOk();
+        $this->putJson('/api/payroll/'.$pBankId, [
+            'payment_status' => 'DISBURSED',
+            'payment_method' => 'BANK',
+            'payment_branch_id' => $branch->id,
+            'bank_account_id' => $bank->id,
+            'payment_reference' => 'TXN-SAL-2',
+        ])->assertOk()
+            ->assertJsonPath('data.payment_method', 'BANK')
+            ->assertJsonPath('data.bank_account_id', $bank->id);
+        $this->assertEquals(10000, $bank->fresh()->current_balance);
+
+        // Re-sending DISBURSED cannot double-deduct bank balance
+        $this->putJson('/api/payroll/'.$pBankId, ['payment_status' => 'DISBURSED'])->assertOk();
+        $this->assertEquals(10000, $bank->fresh()->current_balance);
+
+        // 3. OTHER disbursement leaves both cash and bank untouched
+        $this->putJson('/api/payroll/'.$pTooBigId, [
+            'payment_status' => 'DISBURSED',
+            'payment_method' => 'OTHER',
+        ])->assertOk()->assertJsonPath('data.payment_method', 'OTHER');
+        $this->assertEquals(10000, $bank->fresh()->current_balance);
+        $this->getJson('/api/v1/bank-accounts-summary')
+            ->assertOk()
+            ->assertJsonPath('data.current_cash_in_hand_by_branch.'.$branch->id, 35000);
+    }
+
+    public function test_daily_settlement_tracks_reviewer_name_and_role_on_approve_and_reject(): void
+    {
+        $data = $this->fixture();
+        $branch = $data['branch'];
+        $agent = $data['agent'];
+        $rep = $data['rep'];
+
+        $branchAdminData = $this->postJson('/api/v1/branch-admins', [
+            'name' => 'Gampaha Supervisor',
+            'phone' => '0771239876',
+            'password' => 'secret123',
+            'branch_ids' => [$branch->id],
+            'permissions' => ['dsr-audit'],
+        ])->assertCreated()->json('data');
+        $branchAdmin = User::findOrFail($branchAdminData['id']);
+
+        // Rep submits a daily settlement
+        Sanctum::actingAs($rep);
+        $settlementId = $this->postJson('/api/v1/daily-settlement', [
+            'date' => '2026-12-05',
+            'notes' => 'End of day sheet',
+        ])->assertCreated()->json('data.id');
+
+        // Branch admin rejects it -> audited_by, auditor, audited_by_name, audited_by_role are recorded
+        Sanctum::actingAs($branchAdmin);
+        $this->postJson('/api/v1/daily-settlements/'.$settlementId.'/status', [
+            'status' => 'REJECTED',
+            'notes' => 'Cash short by LKR 500',
+        ])->assertOk()
+            ->assertJsonPath('data.status', 'REJECTED')
+            ->assertJsonPath('data.audited_by', $branchAdmin->id)
+            ->assertJsonPath('data.audited_by_name', 'Gampaha Supervisor')
+            ->assertJsonPath('data.audited_by_role', 'BRANCH_ADMIN');
+
+        // Rep history & admin list both include the rejector details
+        Sanctum::actingAs($rep);
+        $this->getJson('/api/v1/mobile/daily-settlement/history')
+            ->assertOk()
+            ->assertJsonPath('data.0.status', 'REJECTED')
+            ->assertJsonPath('data.0.audited_by_name', 'Gampaha Supervisor')
+            ->assertJsonPath('data.0.audited_by_role', 'BRANCH_ADMIN');
+
+        // Rep resubmits -> clears old audit reviewer while status returns to SUBMITTED
+        $this->postJson('/api/v1/daily-settlement', [
+            'date' => '2026-12-05',
+            'notes' => 'Fixed cash',
+        ])->assertCreated()
+            ->assertJsonPath('data.status', 'SUBMITTED')
+            ->assertJsonPath('data.audited_by', null);
+
+        // Central Agent approves -> records agent as approver
+        Sanctum::actingAs($agent);
+        $this->postJson('/api/v1/daily-settlements/'.$settlementId.'/status', [
+            'status' => 'APPROVED',
+            'notes' => 'Verified ok',
+        ])->assertOk()
+            ->assertJsonPath('data.status', 'APPROVED')
+            ->assertJsonPath('data.audited_by', $agent->id)
+            ->assertJsonPath('data.audited_by_name', $agent->name)
+            ->assertJsonPath('data.audited_by_role', $agent->role);
+
+        $this->getJson('/api/v1/daily-settlements')
+            ->assertOk()
+            ->assertJsonPath('data.0.status', 'APPROVED')
+            ->assertJsonPath('data.0.audited_by_name', $agent->name)
+            ->assertJsonPath('data.0.audited_by_role', $agent->role);
+
+        // Branch admin approves a second settlement, then Central Agent performs final approval on it
+        Sanctum::actingAs($rep);
+        $secondId = $this->postJson('/api/v1/daily-settlement', [
+            'date' => '2026-12-06',
+            'notes' => 'Second sheet',
+        ])->assertCreated()->json('data.id');
+
+        Sanctum::actingAs($branchAdmin);
+        $this->postJson('/api/v1/daily-settlements/'.$secondId.'/status', [
+            'status' => 'APPROVED',
+            'notes' => 'Branch checked',
+        ])->assertOk()
+            ->assertJsonPath('data.audited_by', $branchAdmin->id)
+            ->assertJsonPath('data.audited_by_role', 'BRANCH_ADMIN');
+
+        Sanctum::actingAs($agent);
+        $this->postJson('/api/v1/daily-settlements/'.$secondId.'/status', [
+            'status' => 'APPROVED',
+            'notes' => 'Central Agent final sign-off',
+        ])->assertOk()
+            ->assertJsonPath('data.status', 'APPROVED')
+            ->assertJsonPath('data.audited_by', $agent->id)
+            ->assertJsonPath('data.audited_by_name', $agent->name)
+            ->assertJsonPath('data.audited_by_role', $agent->role)
+            ->assertJsonPath('data.notes', 'Central Agent final sign-off');
+    }
+
 }

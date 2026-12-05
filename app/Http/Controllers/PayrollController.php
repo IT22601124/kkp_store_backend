@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\BankAccount;
+use App\Models\Branch;
 use App\Models\RepAdvance;
 use App\Models\RepAdvanceRecovery;
 use App\Models\SalaryPayroll;
@@ -13,6 +15,36 @@ use Illuminate\Validation\ValidationException;
 
 class PayrollController extends Controller
 {
+    private const STAFF_RELATIONS = [
+        'referrer:id,name,phone,secondary_phone,role,branch_id',
+        'referrer.dsrProfile:id,user_id,rep_code,branch_id',
+        'referrer.branch:id,name,code',
+        'referrer.branches:id,name,code',
+        'paymentBranch:id,name,code',
+        'bankAccount:id,bank_name,account_number,branch_id',
+    ];
+
+    private const DISBURSEMENT_INPUT_KEYS = [
+        'payment_status',
+        'payment_method',
+        'payment_branch_id',
+        'branch_id',
+        'bank_account_id',
+        'payment_reference',
+        'payment_notes',
+    ];
+
+    private function ensurePayrollAccess(Request $request, SalaryPayroll $payroll): void
+    {
+        $payroll->loadMissing(self::STAFF_RELATIONS);
+        $target = $payroll->referrer;
+        if ($target && $target->role === 'BRANCH_ADMIN') {
+            BranchScope::requireGlobalAdmin($request->user(), 'Only central administrators can manage branch admin payroll.');
+            return;
+        }
+        BranchScope::ensureBranch($request->user(), $target?->dsrProfile?->branch_id);
+    }
+
     public function settings(Request $request)
     {
         if ($request->isMethod('PUT')) {
@@ -34,7 +66,8 @@ class PayrollController extends Controller
     public function index(Request $request)
     {
         $scopedBranchIds = BranchScope::branchIds($request->user());
-        $payrolls = SalaryPayroll::when($scopedBranchIds !== null, fn ($q) => $q->whereHas('referrer.dsrProfile', fn ($pq) => $pq->whereIn('branch_id', $scopedBranchIds)))
+        $payrolls = SalaryPayroll::with(self::STAFF_RELATIONS)
+            ->when($scopedBranchIds !== null, fn ($q) => $q->whereHas('referrer.dsrProfile', fn ($pq) => $pq->whereIn('branch_id', $scopedBranchIds)))
             ->latest('id')->get();
         return response()->json(['success' => true, 'data' => $payrolls]);
     }
@@ -55,6 +88,11 @@ class PayrollController extends Controller
             'adjustments.*.description' => 'required|string|max:255',
             'adjustments.*.amount' => 'required|numeric|min:0',
             'payment_status' => 'sometimes|in:DRAFT,APPROVED,DISBURSED',
+            'payment_method' => 'sometimes|nullable|in:CASH,BANK,CHEQUE,OTHER',
+            'payment_branch_id' => 'sometimes|nullable|integer|exists:branches,id',
+            'bank_account_id' => 'sometimes|nullable|integer|exists:bank_accounts,id',
+            'payment_reference' => 'sometimes|nullable|string|max:150',
+            'payment_notes' => 'sometimes|nullable|string|max:1000',
         ]);
         if (array_key_exists('adjustments', $data)) {
             $normalizedAdjustments = array_values(array_filter(array_map(function ($row) {
@@ -80,10 +118,15 @@ class PayrollController extends Controller
         if ($values['net_payable'] < 0) {
             throw ValidationException::withMessages(['total_deductions' => 'Deductions exceed earnings.']);
         }
-        if (User::findOrFail($values['referrer_id'])->role !== 'DSR_REP') {
-            throw ValidationException::withMessages(['referrer_id' => 'Select a sales representative.']);
+        $target = User::with(['dsrProfile', 'branches'])->findOrFail($values['referrer_id']);
+        if (!in_array($target->role, ['DSR_REP', 'BRANCH_ADMIN'], true)) {
+            throw ValidationException::withMessages(['referrer_id' => 'Select a sales representative or branch admin.']);
         }
-        BranchScope::ensureRep($request->user(), (int) $values['referrer_id']);
+        if ($target->role === 'BRANCH_ADMIN') {
+            BranchScope::requireGlobalAdmin($request->user(), 'Only central administrators can manage branch admin payroll.');
+        } else {
+            BranchScope::ensureRep($request->user(), (int) $target->id);
+        }
 
         return array_intersect_key($values, array_flip((new SalaryPayroll)->getFillable()));
     }
@@ -95,7 +138,7 @@ class PayrollController extends Controller
         $payroll = DB::transaction(function () use ($data) {
             User::whereKey($data['referrer_id'])->lockForUpdate()->firstOrFail();
             if (SalaryPayroll::where('referrer_id', $data['referrer_id'])->where('pay_period', $data['pay_period'])->exists()) {
-                throw ValidationException::withMessages(['pay_period' => 'A payroll already exists for this representative and period.']);
+                throw ValidationException::withMessages(['pay_period' => 'A payroll already exists for this staff member and period.']);
             }
             $remainingToRecover = round((float) ($data['advance_recovery'] ?? 0), 2);
             $openAdvances = collect();
@@ -143,24 +186,24 @@ class PayrollController extends Controller
             return $payroll;
         });
 
-        return response()->json(['success' => true, 'data' => $payroll], 201);
+        return response()->json(['success' => true, 'data' => $payroll->fresh(self::STAFF_RELATIONS)], 201);
     }
 
     public function show(Request $request, int $id)
     {
-        $payroll = SalaryPayroll::with('referrer.dsrProfile')->findOrFail($id);
-        BranchScope::ensureBranch($request->user(), $payroll->referrer?->dsrProfile?->branch_id);
+        $payroll = SalaryPayroll::with(self::STAFF_RELATIONS)->findOrFail($id);
+        $this->ensurePayrollAccess($request, $payroll);
         return response()->json(['success' => true, 'data' => $payroll]);
     }
 
     public function update(Request $request, int $id)
     {
         $payroll = DB::transaction(function () use ($request, $id) {
-            $payroll = SalaryPayroll::with('referrer.dsrProfile')->whereKey($id)->lockForUpdate()->firstOrFail();
-            BranchScope::ensureBranch($request->user(), $payroll->referrer?->dsrProfile?->branch_id);
+            $payroll = SalaryPayroll::with(self::STAFF_RELATIONS)->whereKey($id)->lockForUpdate()->firstOrFail();
+            $this->ensurePayrollAccess($request, $payroll);
             $data = $this->input($request, $payroll);
             if ((int) $data['referrer_id'] !== (int) $payroll->referrer_id || $data['pay_period'] !== $payroll->pay_period) {
-                throw ValidationException::withMessages(['pay_period' => 'Create a separate draft for a different representative or pay period.']);
+                throw ValidationException::withMessages(['pay_period' => 'Create a separate draft for a different staff member or pay period.']);
             }
             $status = $data['payment_status'] ?? $payroll->payment_status;
             if ($payroll->payment_status === 'DISBURSED') {
@@ -172,17 +215,77 @@ class PayrollController extends Controller
             if ($status !== $payroll->payment_status && !in_array($payroll->payment_status.':'.$status, ['DRAFT:APPROVED', 'APPROVED:DISBURSED'])) {
                 throw ValidationException::withMessages(['payment_status' => 'Approve a draft before disbursing it.']);
             }
-            if ($payroll->payment_status === 'APPROVED' && count($request->except('payment_status')) > 0) {
+            if ($payroll->payment_status === 'APPROVED' && count($request->except(self::DISBURSEMENT_INPUT_KEYS)) > 0) {
                 throw ValidationException::withMessages(['payroll' => 'Approved payroll amounts cannot be edited.']);
             }
             if ($request->has('advance_recovery') && (float) $request->input('advance_recovery') !== (float) $payroll->advance_recovery) {
                 throw ValidationException::withMessages(['advance_recovery' => 'Delete and recreate the draft payroll to change advance recovery.']);
             }
-            if ($status === 'DISBURSED') {
+            if ($status !== 'DISBURSED') {
+                unset($data['payment_method'], $data['payment_branch_id'], $data['bank_account_id'], $data['payment_reference'], $data['payment_notes']);
+            } else {
+                $method = strtoupper((string) ($data['payment_method'] ?? 'OTHER'));
+                if (!in_array($method, ['CASH', 'BANK', 'CHEQUE', 'OTHER'], true)) {
+                    throw ValidationException::withMessages(['payment_method' => 'Select a valid payment method.']);
+                }
+                $staff = $payroll->referrer;
+                $rawBranchInput = $data['payment_branch_id'] ?? $request->input('branch_id');
+                $resolvedBranchId = ($rawBranchInput !== null && $rawBranchInput !== '')
+                    ? (int) $rawBranchInput
+                    : ($staff?->dsrProfile?->branch_id
+                        ?? ($staff && $staff->isBranchAdmin() ? ($staff->assignedBranchIds()[0] ?? $staff->branch_id) : $staff?->branch_id));
+
+                if ($method === 'CASH') {
+                    if (!$resolvedBranchId || !Branch::whereKey($resolvedBranchId)->exists()) {
+                        throw ValidationException::withMessages(['payment_branch_id' => 'Select a branch to deduct cash in hand from.']);
+                    }
+                    BranchScope::ensureBranch($request->user(), $resolvedBranchId, 'You can only disburse cash from your assigned branch.');
+                    $data['payment_branch_id'] = $resolvedBranchId;
+                    $data['bank_account_id'] = null;
+                } elseif (in_array($method, ['BANK', 'CHEQUE'], true)) {
+                    $bankId = isset($data['bank_account_id']) ? (int) $data['bank_account_id'] : null;
+                    if (!$bankId) {
+                        throw ValidationException::withMessages(['bank_account_id' => 'Select a bank account for bank or cheque salary disbursement.']);
+                    }
+                    $account = BankAccount::whereKey($bankId)->lockForUpdate()->first();
+                    if (!$account) {
+                        throw ValidationException::withMessages(['bank_account_id' => 'The selected bank account does not exist.']);
+                    }
+                    BranchScope::ensureBranch($request->user(), $account->branch_id, 'You can only use bank accounts in your assigned branch.');
+                    if ($resolvedBranchId && $account->branch_id !== null && (int) $account->branch_id !== (int) $resolvedBranchId) {
+                        throw ValidationException::withMessages(['bank_account_id' => 'Select a bank account assigned to the selected branch.']);
+                    }
+                    if (!$account->is_active || $account->currency !== 'LKR') {
+                        throw ValidationException::withMessages(['bank_account_id' => 'Select an active LKR bank account.']);
+                    }
+                    $netCents = (int) round((float) $payroll->net_payable * 100);
+                    $newBalanceCents = (int) round((float) $account->current_balance * 100) - $netCents;
+                    if ($netCents > 0 && $newBalanceCents < 0) {
+                        throw ValidationException::withMessages([
+                            'bank_account_id' => "Insufficient balance in {$account->bank_name} to disburse this salary.",
+                        ]);
+                    }
+                    if ($netCents > 0) {
+                        $account->update(['current_balance' => number_format($newBalanceCents / 100, 2, '.', '')]);
+                    }
+                    $data['payment_branch_id'] = $resolvedBranchId ? (int) $resolvedBranchId : ($account->branch_id ? (int) $account->branch_id : null);
+                    $data['bank_account_id'] = $account->id;
+                } else {
+                    $data['payment_branch_id'] = $resolvedBranchId ? (int) $resolvedBranchId : null;
+                    $data['bank_account_id'] = null;
+                }
+
+                $data['payment_method'] = $method;
+                $data['payment_reference'] = isset($data['payment_reference']) && trim((string) $data['payment_reference']) !== ''
+                    ? trim((string) $data['payment_reference'])
+                    : null;
+                $data['payment_notes'] = isset($data['payment_notes']) && trim((string) $data['payment_notes']) !== ''
+                    ? trim((string) $data['payment_notes'])
+                    : null;
                 $data['payment_date'] = now()->toDateString();
             }
             $payroll->update($data);
-            return $payroll;
+            return $payroll->fresh(self::STAFF_RELATIONS);
         });
 
         return response()->json(['success' => true, 'data' => $payroll]);
@@ -191,8 +294,8 @@ class PayrollController extends Controller
     public function destroy(Request $request, int $id)
     {
         DB::transaction(function () use ($request, $id) {
-            $payroll = SalaryPayroll::with('referrer.dsrProfile')->whereKey($id)->lockForUpdate()->firstOrFail();
-            BranchScope::ensureBranch($request->user(), $payroll->referrer?->dsrProfile?->branch_id);
+            $payroll = SalaryPayroll::with(self::STAFF_RELATIONS)->whereKey($id)->lockForUpdate()->firstOrFail();
+            $this->ensurePayrollAccess($request, $payroll);
             if ($payroll->payment_status !== 'DRAFT') {
                 throw ValidationException::withMessages(['payroll' => 'Only draft payrolls can be deleted.']);
             }

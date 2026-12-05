@@ -4,6 +4,7 @@ use App\Http\Controllers\AuthController;
 use App\Http\Controllers\NotificationBroadcastController;
 use App\Http\Controllers\v1\MobileNotificationController;
 use App\Http\Controllers\BankAccountController;
+use App\Http\Controllers\ExpenseController;
 use App\Http\Controllers\BranchAdminController;
 use App\Http\Controllers\BranchController;
 use App\Http\Controllers\CategoryController;
@@ -132,6 +133,7 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveApiUser::class])->
     Route::match(['get', 'put'], '/payroll-settings', [PayrollController::class, 'settings']);
     Route::apiResource('payroll', PayrollController::class);
     Route::apiResource('rep-advances', RepAdvanceController::class)->only(['index', 'store', 'destroy']);
+    Route::apiResource('expenses', ExpenseController::class)->except(['show']);
 
     // Agent Bank Account Management Routes
     Route::get('/bank-accounts-summary', [BankAccountController::class, 'getAccountSummary']);
