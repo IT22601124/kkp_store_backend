@@ -230,7 +230,8 @@ class PayrollController extends Controller
                 }
                 $staff = $payroll->referrer;
                 $rawBranchInput = $data['payment_branch_id'] ?? $request->input('branch_id');
-                $resolvedBranchId = ($rawBranchInput !== null && $rawBranchInput !== '')
+                $hasExplicitBranch = $rawBranchInput !== null && $rawBranchInput !== '';
+                $resolvedBranchId = $hasExplicitBranch
                     ? (int) $rawBranchInput
                     : ($staff?->dsrProfile?->branch_id
                         ?? ($staff && $staff->isBranchAdmin() ? ($staff->assignedBranchIds()[0] ?? $staff->branch_id) : $staff?->branch_id));
@@ -252,7 +253,7 @@ class PayrollController extends Controller
                         throw ValidationException::withMessages(['bank_account_id' => 'The selected bank account does not exist.']);
                     }
                     BranchScope::ensureBranch($request->user(), $account->branch_id, 'You can only use bank accounts in your assigned branch.');
-                    if ($resolvedBranchId && $account->branch_id !== null && (int) $account->branch_id !== (int) $resolvedBranchId) {
+                    if ($hasExplicitBranch && $account->branch_id !== null && (int) $account->branch_id !== (int) $resolvedBranchId) {
                         throw ValidationException::withMessages(['bank_account_id' => 'Select a bank account assigned to the selected branch.']);
                     }
                     if (!$account->is_active || $account->currency !== 'LKR') {
@@ -268,7 +269,7 @@ class PayrollController extends Controller
                     if ($netCents > 0) {
                         $account->update(['current_balance' => number_format($newBalanceCents / 100, 2, '.', '')]);
                     }
-                    $data['payment_branch_id'] = $resolvedBranchId ? (int) $resolvedBranchId : ($account->branch_id ? (int) $account->branch_id : null);
+                    $data['payment_branch_id'] = $hasExplicitBranch ? (int) $resolvedBranchId : ($account->branch_id ? (int) $account->branch_id : null);
                     $data['bank_account_id'] = $account->id;
                 } else {
                     $data['payment_branch_id'] = $resolvedBranchId ? (int) $resolvedBranchId : null;

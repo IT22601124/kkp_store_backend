@@ -1564,6 +1564,35 @@ class WebWorkflowTest extends TestCase
         $this->putJson('/api/payroll/'.$pBankId, ['payment_status' => 'DISBURSED'])->assertOk();
         $this->assertEquals(10000, $bank->fresh()->current_balance);
 
+        // 2b. Central admin can pay a branch rep from another branch / HQ bank account when payment_branch_id is null
+        $hqBranch = Branch::create(['name' => 'Head Office', 'code' => 'HQ', 'location' => 'Colombo', 'status' => 'ACTIVE']);
+        $hqBank = BankAccount::create([
+            'branch_id' => $hqBranch->id,
+            'bank_name' => 'HQ Salary Bank',
+            'account_number' => 'HQ-900',
+            'account_name' => 'HQ Payroll Account',
+            'account_type' => 'CURRENT',
+            'opening_balance' => 50000,
+            'current_balance' => 50000,
+            'currency' => 'LKR',
+            'is_active' => true,
+        ]);
+        $pHqBankId = $this->postJson('/api/payroll', [
+            'referrer_id' => $data['rep']->id,
+            'pay_period' => '2027-02',
+            'basic_salary' => 12000,
+        ])->assertCreated()->json('data.id');
+        $this->putJson('/api/payroll/'.$pHqBankId, ['payment_status' => 'APPROVED'])->assertOk();
+        $this->putJson('/api/payroll/'.$pHqBankId, [
+            'payment_status' => 'DISBURSED',
+            'payment_method' => 'BANK',
+            'payment_branch_id' => null,
+            'bank_account_id' => $hqBank->id,
+        ])->assertOk()
+            ->assertJsonPath('data.bank_account_id', $hqBank->id)
+            ->assertJsonPath('data.payment_branch_id', $hqBranch->id);
+        $this->assertEquals(38000, $hqBank->fresh()->current_balance);
+
         // 3. OTHER disbursement leaves both cash and bank untouched
         $this->putJson('/api/payroll/'.$pTooBigId, [
             'payment_status' => 'DISBURSED',
@@ -1667,6 +1696,76 @@ class WebWorkflowTest extends TestCase
             ->assertJsonPath('data.audited_by_name', $agent->name)
             ->assertJsonPath('data.audited_by_role', $agent->role)
             ->assertJsonPath('data.notes', 'Central Agent final sign-off');
+    }
+
+    public function test_system_activity_log_captures_model_changes_and_enforces_scoping(): void
+    {
+        $data = $this->fixture();
+        $branchA = $data['branch'];
+        $branchB = Branch::create(['name' => 'Matara Hub', 'code' => 'MAT', 'location' => 'Matara', 'status' => 'ACTIVE']);
+
+        // Creating an item and updating it should automatically log CREATED and UPDATED entries
+        $item = Item::create([
+            'item_code' => 'ACT-1',
+            'item_name' => 'Activity Test SIM',
+            'unit' => 'pcs',
+            'purchase_price' => 100,
+            'selling_price' => 120,
+            'agent_margin' => 20,
+            'status' => 'ACTIVE',
+        ]);
+        $item->update(['selling_price' => 130]);
+
+        $this->getJson('/api/v1/activity-logs?module=ITEM&search=ACT-1')
+            ->assertOk()
+            ->assertJsonCount(2, 'data')
+            ->assertJsonPath('data.0.action', 'UPDATED')
+            ->assertJsonPath('data.0.changes.before.selling_price', '120.00')
+            ->assertJsonPath('data.0.changes.after.selling_price', '130.00')
+            ->assertJsonPath('data.1.action', 'CREATED');
+
+        // Branch admin without activity-logs permission is forbidden; with permission sees only assigned branch/own actions
+        $branchAdmin = User::create([
+            'name' => 'Matara Supervisor',
+            'phone' => '0775551234',
+            'password' => 'secret123',
+            'role' => 'BRANCH_ADMIN',
+            'branch_id' => $branchB->id,
+            'permissions' => ['dashboard'],
+            'status' => 'ACTIVE',
+        ]);
+        $branchAdmin->branches()->sync([$branchB->id]);
+
+        Sanctum::actingAs($branchAdmin);
+        $this->getJson('/api/v1/activity-logs')->assertForbidden();
+
+        $branchAdmin->update(['permissions' => ['dashboard', 'activity-logs']]);
+        Expense::create([
+            'expense_code' => 'EXP-A',
+            'branch_id' => $branchA->id,
+            'title' => 'Galle Fuel',
+            'category' => 'Fuel',
+            'amount' => 1500,
+            'payment_method' => 'CASH',
+            'expense_date' => '2026-12-19',
+            'status' => 'RECORDED',
+            'created_by' => $data['agent']->id,
+        ]);
+        Expense::create([
+            'expense_code' => 'EXP-B',
+            'branch_id' => $branchB->id,
+            'title' => 'Matara Fuel',
+            'category' => 'Fuel',
+            'amount' => 2500,
+            'payment_method' => 'CASH',
+            'expense_date' => '2026-12-19',
+            'status' => 'RECORDED',
+            'created_by' => $branchAdmin->id,
+        ]);
+
+        $logs = $this->getJson('/api/v1/activity-logs?module=EXPENSE')->assertOk()->json('data');
+        $this->assertCount(1, $logs);
+        $this->assertSame('EXP-B', $logs[0]['subject_label']);
     }
 
 }

@@ -90,6 +90,7 @@ class ActiveApiUser
                 'write' => ['dsr-audit', 'shops-routes'],
             ],
             'SaleController' => ['write' => ['dsr-audit', 'shops-routes', 'cash-bank']],
+            'ActivityLogController' => ['read' => ['activity-logs']],
         ];
 
         $bucket = $rules[$controller][$isRead ? 'read' : 'write'] ?? null;

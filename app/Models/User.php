@@ -32,6 +32,7 @@ class User extends Authenticatable
         'targets',
         'payroll',
         'reports',
+        'activity-logs',
         'settings',
     ];
 

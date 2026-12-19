@@ -5,6 +5,7 @@ namespace App\Http\Controllers\v1;
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
 use App\Models\User;
+use App\Services\ActivityLogger;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
@@ -87,6 +88,7 @@ class MobileRepAuthController extends Controller
 
             // Create Sanctum authentication token for mobile app
             $token = $user->createToken('mobile_rep_token')->plainTextToken;
+            ActivityLogger::logAuth($user, 'LOGIN', "{$user->name} (DSR_REP) signed in to mobile app", $request);
 
             return $this->successResponse(
                 [
@@ -171,7 +173,11 @@ class MobileRepAuthController extends Controller
     public function logout(Request $request)
     {
         try {
-            $request->user()->currentAccessToken()->delete();
+            $user = $request->user();
+            if ($user instanceof User) {
+                ActivityLogger::logAuth($user, 'LOGOUT', "{$user->name} (DSR_REP) signed out of mobile app", $request);
+            }
+            $user->currentAccessToken()?->delete();
 
             return $this->successResponse(
                 null,

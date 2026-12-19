@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\AuthController;
+use App\Http\Controllers\ActivityLogController;
 use App\Http\Controllers\NotificationBroadcastController;
 use App\Http\Controllers\v1\MobileNotificationController;
 use App\Http\Controllers\BankAccountController;
@@ -244,5 +245,9 @@ Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveApiUser::class])->
     Route::get('/v1/bank-transfers/{id}', [BankTransferController::class, 'show']);
     Route::match(['post', 'put'], '/bank-transfers/{id}/verify', [BankTransferController::class, 'verify']);
     Route::match(['post', 'put'], '/v1/bank-transfers/{id}/verify', [BankTransferController::class, 'verify']);
+
+    // System Activity Logs
+    Route::get('/activity-logs', [ActivityLogController::class, 'index']);
+    Route::get('/v1/activity-logs', [ActivityLogController::class, 'index']);
 
 });

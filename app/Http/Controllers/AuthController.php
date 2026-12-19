@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\User;
 use App\Http\Traits\ApiResponse;
+use App\Services\ActivityLogger;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
@@ -73,6 +74,7 @@ class AuthController extends Controller
                 $user->update(['fcm_token' => $fcmToken]);
             }
             $user->load(['branch:id,name,code', 'branches:id,name,code']);
+            ActivityLogger::logAuth($user, 'LOGIN', "{$user->name} ({$user->role}) signed in to web portal", $request);
             // 5. Return successful response
             return $this->successResponse(
                 [
@@ -97,7 +99,11 @@ class AuthController extends Controller
 
     public function logout(Request $request)
     {
-        $request->user()->currentAccessToken()?->delete();
+        $user = $request->user();
+        if ($user instanceof User) {
+            ActivityLogger::logAuth($user, 'LOGOUT', "{$user->name} ({$user->role}) signed out of web portal", $request);
+        }
+        $user->currentAccessToken()?->delete();
         return response()->json(['success' => true, 'message' => 'Logged out successfully']);
     }
 
