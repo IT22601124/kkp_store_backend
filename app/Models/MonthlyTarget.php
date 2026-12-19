@@ -18,9 +18,18 @@ class MonthlyTarget extends Model
         'achieved_amount',
         'target_units',
         'achieved_units',
+        'item_lines',
         'commission_rate_percent',
-        'status'
+        'status',
+        'notes',
     ];
+
+    protected function casts(): array
+    {
+        return [
+            'item_lines' => 'array',
+        ];
+    }
 
     public function referrer()
     {

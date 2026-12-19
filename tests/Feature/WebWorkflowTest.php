@@ -1768,4 +1768,88 @@ class WebWorkflowTest extends TestCase
         $this->assertSame('EXP-B', $logs[0]['subject_label']);
     }
 
+    public function test_targets_support_per_item_monthly_targets_and_live_item_achievements(): void
+    {
+        $data = $this->fixture();
+        $item2 = Item::create([
+            'name' => 'Second Item',
+            'code' => 'ITEM2',
+            'category_id' => $data['item']->category_id,
+            'purchase_price' => 120,
+            'selling_price' => 250,
+            'status' => 'ACTIVE',
+        ]);
+
+        $response = $this->postJson('/api/targets', [
+            'referrer_id' => $data['rep']->id,
+            'target_month' => '2026-12',
+            'item_lines' => [
+                ['item_id' => $data['item']->id, 'target_qty' => 20],
+                ['item_id' => $item2->id, 'target_qty' => 10],
+            ],
+            'notes' => 'Per-item quota',
+        ])->assertCreated();
+
+        // 20 * 100 + 10 * 250 = 4500, total units = 30
+        $response->assertJsonPath('data.target_units', 30)
+            ->assertJsonPath('data.target_amount', 4500)
+            ->assertJsonCount(2, 'data.item_lines');
+
+        $completedSale = Sale::create([
+            'sale_code' => 'TARGET-ITEM-1',
+            'rep_id' => $data['rep']->id,
+            'shop_id' => $data['shop']->id,
+            'sale_date' => '2026-12-10',
+            'status' => 'COMPLETED',
+            'total_amount' => 1000,
+        ]);
+        \App\Models\SaleItem::create([
+            'sale_id' => $completedSale->id,
+            'item_id' => $data['item']->id,
+            'quantity' => 5,
+            'unit_price' => 100,
+            'discount' => 0,
+            'subtotal' => 500,
+        ]);
+        \App\Models\SaleItem::create([
+            'sale_id' => $completedSale->id,
+            'item_id' => $item2->id,
+            'quantity' => 2,
+            'unit_price' => 250,
+            'discount' => 0,
+            'subtotal' => 500,
+        ]);
+
+        $cancelledSale = Sale::create([
+            'sale_code' => 'TARGET-ITEM-CANCELLED',
+            'rep_id' => $data['rep']->id,
+            'shop_id' => $data['shop']->id,
+            'sale_date' => '2026-12-11',
+            'status' => 'CANCELLED',
+            'total_amount' => 500,
+        ]);
+        \App\Models\SaleItem::create([
+            'sale_id' => $cancelledSale->id,
+            'item_id' => $data['item']->id,
+            'quantity' => 4,
+            'unit_price' => 100,
+            'discount' => 0,
+            'subtotal' => 400,
+        ]);
+
+        $list = $this->getJson('/api/targets?month=2026-12')
+            ->assertOk()
+            ->assertJsonPath('data.0.achieved_units', 7)
+            ->assertJsonPath('data.0.achieved_amount', 1000);
+        $this->assertSame(5, $list->json('data.0.item_lines.0.achieved_qty'));
+        $this->assertSame(2, $list->json('data.0.item_lines.1.achieved_qty'));
+
+        Sanctum::actingAs($data['rep']);
+        $this->getJson('/api/v1/mobile/target?target_month=2026-12')
+            ->assertOk()
+            ->assertJsonPath('goals.monthly_target_units', 30)
+            ->assertJsonPath('goals.monthly_achieved_units', 7)
+            ->assertJsonCount(2, 'goals.item_breakdown');
+    }
+
 }
