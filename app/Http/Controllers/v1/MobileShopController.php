@@ -3,48 +3,41 @@
 namespace App\Http\Controllers\v1;
 
 use App\Http\Controllers\Controller;
+use App\Events\ShopCreated;
 use App\Http\Traits\ApiResponse;
 use App\Models\Shop;
 use App\Models\ShopGpsLocation;
 use App\Models\Route;
 use App\Models\Sale;
+use App\Models\User;
+use App\Http\Traits\FirebaseNotification;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use Throwable;
+use App\Services\BranchScope;
+use App\Services\RepAccess;
+use App\Services\ShopFormatter;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class MobileShopController extends Controller
 {
     use ApiResponse;
+    use FirebaseNotification;
+
+    private const SHOP_EAGER_RELATIONS = [
+        'route:id,branch_id,route_name,assigned_referrer_id',
+        'route.branch:id,name',
+        'unpaidCreditSales:id,shop_id,rep_id,payment_due_date',
+        'pendingCreditLimitRequest',
+    ];
 
     /**
      * Format shop for mobile API response (providing both snake_case and camelCase keys).
      */
     private function formatShop(Shop $shop): array
     {
-        return [
-            'id' => (int)$shop->id,
-            'route_id' => $shop->route_id ? (int)$shop->route_id : 1,
-            'routeId' => $shop->route_id ? (int)$shop->route_id : 1,
-            'shop_code' => $shop->shop_code,
-            'shopCode' => $shop->shop_code,
-            'shop_name' => $shop->shop_name,
-            'shopName' => $shop->shop_name,
-            'owner_name' => $shop->owner_name ?? '',
-            'ownerName' => $shop->owner_name ?? '',
-            'phone' => $shop->phone ?? '',
-            'address' => $shop->address ?? '',
-            'latitude' => $shop->latitude !== null ? (float)$shop->latitude : null,
-            'longitude' => $shop->longitude !== null ? (float)$shop->longitude : null,
-            'credit_limit' => (float)$shop->credit_limit,
-            'creditLimit' => (float)$shop->credit_limit,
-            'current_credit_balance' => (float)$shop->current_credit_balance,
-            'currentCreditBalance' => (float)$shop->current_credit_balance,
-            'status' => strtoupper($shop->status ?? 'GOOD'),
-            'created_by' => $shop->created_by ? (int)$shop->created_by : null,
-            'createdBy' => $shop->created_by ? (int)$shop->created_by : null,
-            'created_at' => $shop->created_at,
-            'updated_at' => $shop->updated_at
-        ];
+        return ShopFormatter::format($shop);
     }
 
     /**
@@ -53,7 +46,9 @@ class MobileShopController extends Controller
     public function index(Request $request)
     {
         try {
-            $query = Shop::orderBy('id', 'desc');
+            $query = RepAccess::shops(Shop::query(), $request->user())
+                ->with(self::SHOP_EAGER_RELATIONS)
+                ->orderBy('id', 'desc');
 
             if ($request->has('route_id') || $request->has('routeId')) {
                 $routeId = $request->input('route_id') ?? $request->input('routeId');
@@ -91,158 +86,160 @@ class MobileShopController extends Controller
     /**
      * Create a new shop for mobile application.
      */
+    private function shopInput(Request $request, ?Shop $shop = null): array
+    {
+        foreach (['shop_name' => 'shopName', 'owner_name' => 'ownerName', 'route_id' => 'routeId',
+            'shop_code' => 'shopCode', 'credit_limit' => 'creditLimit', 'current_credit_balance' => 'currentCreditBalance'] as $key => $alias) {
+            if (!$request->has($key) && $request->has($alias)) {
+                $request->merge([$key => $request->input($alias)]);
+            }
+        }
+        $data = $request->validate([
+            'shop_name' => ($shop ? 'sometimes' : 'required').'|string|max:255',
+            'owner_name' => 'nullable|string|max:255',
+            'phone' => 'nullable|string|max:30', 'address' => 'nullable|string|max:2000',
+            'route_id' => 'nullable|integer|exists:routes,id',
+            'latitude' => 'nullable|numeric|between:-90,90', 'longitude' => 'nullable|numeric|between:-180,180',
+            'credit_limit' => 'nullable|numeric|min:0',
+            'current_credit_balance' => 'nullable|numeric|min:0',
+            'shop_code' => 'nullable|string|max:100|unique:shops,shop_code'.($shop ? ','.$shop->id : ''),
+            'accuracy' => 'nullable|numeric|min:0',
+            'status' => 'nullable|string|in:GOOD,OVERDUE,HOLD',
+        ]);
+        $user = $request->user();
+        $routeId = $data['route_id'] ?? $shop?->route_id ?? $user->dsrProfile?->assigned_route_id;
+        if (!$routeId) {
+            throw ValidationException::withMessages(['route_id' => 'A valid route is required.']);
+        }
+        if ($user->role === 'DSR_REP' && (int) $routeId !== (int) $user->dsrProfile?->assigned_route_id
+            && (!$shop || (int) $routeId !== (int) $shop->route_id)) {
+            abort(403, 'Use your assigned route.');
+        }
+        if ($user->isBranchAdmin()) {
+            $route = Route::find($routeId);
+            if (!$route) {
+                abort(403, 'Use a route belonging to your assigned branch.');
+            }
+            BranchScope::ensureBranch($user, $route->branch_id, 'Use a route belonging to your assigned branch.');
+        }
+        if ($user->role === 'DSR_REP') {
+            if ($shop === null) {
+                if (array_key_exists('credit_limit', $data) && $data['credit_limit'] !== null && (float) $data['credit_limit'] > 0) {
+                    throw ValidationException::withMessages([
+                        'credit_limit' => 'Sales reps cannot set a credit limit directly. Please submit a credit limit request for admin approval.',
+                    ]);
+                }
+                $data['credit_limit'] = 0;
+            } else {
+                if (array_key_exists('credit_limit', $data) && $data['credit_limit'] !== null
+                    && abs((float) $data['credit_limit'] - (float) $shop->credit_limit) >= 0.005) {
+                    throw ValidationException::withMessages([
+                        'credit_limit' => 'Credit limit cannot be edited directly by sales reps. Please submit a credit limit request for admin approval.',
+                    ]);
+                }
+                unset($data['credit_limit']);
+            }
+        }
+        if (isset($data['current_credit_balance']) && (float) $data['current_credit_balance'] !== (float) ($shop?->current_credit_balance ?? 0)) {
+            throw ValidationException::withMessages(['current_credit_balance' => 'Record debt through invoices and collections.']);
+        }
+        unset($data['current_credit_balance']);
+        $data['route_id'] = $routeId;
+        return $data;
+    }
+
     public function store(Request $request)
     {
+        $data = $this->shopInput($request);
+        $shop = DB::transaction(function () use ($data, $request) {
+            $data['shop_code'] = $data['shop_code'] ?? 'SHP-'.strtoupper(bin2hex(random_bytes(8)));
+            $data['created_by'] = $request->user()->id;
+            $shop = Shop::create($data);
+            $this->saveGps($shop, $request);
+            return $shop;
+        });
+
         try {
-            // Flexible input mapping for both snake_case and camelCase
-            $shopName = $request->input('shop_name') ?? $request->input('shopName') ?? $request->input('name');
-            $ownerName = $request->input('owner_name') ?? $request->input('ownerName');
-            $phone = $request->input('phone') ?? $request->input('contact_number') ?? $request->input('mobile');
-            $address = $request->input('address');
-            $routeId = $request->input('route_id') ?? $request->input('routeId') ?? 1;
-            $shopCode = $request->input('shop_code') ?? $request->input('shopCode');
-            $lat = $request->input('latitude') ?? $request->input('lat');
-            $lng = $request->input('longitude') ?? $request->input('lng');
-            $accuracy = $request->input('accuracy');
-            $creditLimit = $request->input('credit_limit') ?? $request->input('creditLimit') ?? 100000.00;
-            $currentCreditBalance = $request->input('current_credit_balance') ?? $request->input('currentCreditBalance') ?? 0.00;
-            $status = $request->input('status') ?? 'GOOD';
-            $createdBy = $request->user() ? $request->user()->id : ($request->input('created_by') ?? $request->input('createdBy'));
+            event(new ShopCreated($shop));
+            Log::info("[MobileShopController] ShopCreated broadcast dispatched for Shop #{$shop->id}");
+        } catch (Throwable $th) {
+            Log::warning('[MobileShopController] Shop realtime broadcast error: '.$th->getMessage());
+        }
 
-            // Validate mandatory fields
-            if (empty($shopName)) {
-                return $this->errorResponse('Shop name (shop_name / shopName) is required', 422);
-            }
+        try {
+            $assignedReps = User::where('role', 'DSR_REP')
+                ->where('status', 'ACTIVE')
+                ->whereHas('dsrProfile', fn ($query) => $query->where('assigned_route_id', $shop->route_id))
+                ->whereNotNull('fcm_token')
+                ->where('fcm_token', '<>', '')
+                ->get(['id', 'name', 'fcm_token']);
 
-            // Auto-generate shop code if missing
-            if (empty($shopCode)) {
-                $count = Shop::count() + 1;
-                $prefix = 'SHP-' . date('Ymd') . '-';
-                $shopCode = $prefix . str_pad($count, 4, '0', STR_PAD_LEFT);
-                
-                // Ensure uniqueness
-                while (Shop::where('shop_code', $shopCode)->exists()) {
-                    $count++;
-                    $shopCode = $prefix . str_pad($count, 4, '0', STR_PAD_LEFT);
-                }
-            } else {
-                $shopCode = strtoupper($shopCode);
-                // Check if shop_code is already taken
-                if (Shop::where('shop_code', $shopCode)->exists()) {
-                    return $this->errorResponse("Shop code '{$shopCode}' already exists", 422);
+            foreach ($assignedReps as $assignedRep) {
+                $result = $this->sendFirebaseNotification(
+                    $assignedRep->fcm_token,
+                    'New Shop Added to Your Route',
+                    "Shop {$shop->shop_name} has been added to your assigned route.",
+                    [
+                        'type' => 'shop_created',
+                        'shop_id' => (string) $shop->id,
+                        'route_id' => (string) $shop->route_id,
+                        'shop_code' => (string) $shop->shop_code,
+                        'click_action' => 'FLUTTER_NOTIFICATION_CLICK',
+                    ]
+                );
+
+                if (!empty($result['success'])) {
+                    Log::info("[MobileShopController] Firebase shop notification sent to DSR #{$assignedRep->id} for Shop #{$shop->id}");
+                } else {
+                    Log::warning("[MobileShopController] Firebase shop notification failed for DSR #{$assignedRep->id}: ".($result['message'] ?? 'Unknown reason'));
                 }
             }
+        } catch (Throwable $th) {
+            Log::warning('[MobileShopController] Firebase shop notification error: '.$th->getMessage());
+        }
 
-            // Create shop model
-            $shop = Shop::create([
-                'route_id' => $routeId,
-                'shop_code' => $shopCode,
-                'shop_name' => $shopName,
-                'owner_name' => $ownerName ?? '',
-                'phone' => $phone ?? '',
-                'address' => $address ?? '',
-                'latitude' => $lat !== null ? (float)$lat : null,
-                'longitude' => $lng !== null ? (float)$lng : null,
-                'credit_limit' => (float)$creditLimit,
-                'current_credit_balance' => (float)$currentCreditBalance,
-                'status' => strtoupper($status),
-                'created_by' => $createdBy
+        return $this->successResponse($this->formatShop($shop), 'Shop created successfully', 201);
+    }
+
+    public function update(Request $request, int $id)
+    {
+        $shop = RepAccess::shop($request->user(), $id);
+        $data = $this->shopInput($request, $shop);
+        DB::transaction(function () use ($data, $shop, $request) {
+            $shop->update($data);
+            $this->saveGps($shop, $request);
+        });
+        return $this->successResponse($this->formatShop($shop->fresh()), 'Shop updated successfully');
+    }
+
+    private function saveGps(Shop $shop, Request $request): void
+    {
+        if ($shop->latitude !== null && $shop->longitude !== null) {
+            ShopGpsLocation::create([
+                'shop_id' => $shop->id, 'latitude' => $shop->latitude, 'longitude' => $shop->longitude,
+                'accuracy' => $request->input('accuracy'), 'captured_by_user_id' => $request->user()->id,
+                'address_text' => $shop->address ?? '', 'is_verified' => false,
             ]);
-
-            // If GPS coordinates provided, record in shop_gps_locations table as well
-            if ($lat !== null && $lng !== null) {
-                $userId = null;
-                if ($request->user()) {
-                    $userId = $request->user()->id;
-                }
-
-                ShopGpsLocation::create([
-                    'shop_id' => $shop->id,
-                    'latitude' => (float)$lat,
-                    'longitude' => (float)$lng,
-                    'accuracy' => $accuracy !== null ? (float)$accuracy : null,
-                    'captured_by_user_id' => $userId,
-                    'address_text' => $address ?? '',
-                    'is_verified' => true
-                ]);
-            }
-
-
-            return $this->successResponse(
-                $this->formatShop($shop),
-                'Shop created successfully via mobile API',
-                201
-            );
-
-        } catch (Throwable $th) {
-            Log::error('MobileShopController store error: ' . $th->getMessage());
-            return $this->errorResponse(
-                'Failed to create shop',
-                500,
-                $th->getMessage()
-            );
         }
     }
 
-    /**
-     * Get details of a single shop for mobile.
-     */
-    public function show($id)
+    public function show(Request $request, int $id)
     {
-        try {
-            $shop = Shop::find($id);
-            if (!$shop) {
-                return $this->errorResponse('Shop not found', 404);
-            }
-
-            return $this->successResponse(
-                $this->formatShop($shop),
-                'Shop details retrieved successfully',
-                200
-            );
-        } catch (Throwable $th) {
-            return $this->errorResponse(
-                'Failed to retrieve shop details',
-                500,
-                $th->getMessage()
-            );
-        }
+        return $this->successResponse($this->formatShop(RepAccess::shop($request->user(), $id)), 'Shop retrieved successfully');
     }
 
-    /**
-     * Delete a shop record for mobile application.
-     */
-    public function destroy($id)
+    public function destroy(Request $request, int $id)
     {
-        try {
-            $shop = Shop::find($id);
-            if (!$shop) {
-                return $this->errorResponse('Shop not found', 404);
+        $shop = RepAccess::shop($request->user(), $id);
+        DB::transaction(function () use ($shop) {
+            $shop = Shop::whereKey($shop->id)->lockForUpdate()->firstOrFail();
+            if ((float) $shop->current_credit_balance > 0 || Sale::where('shop_id', $shop->id)->exists()) {
+                throw ValidationException::withMessages(['shop' => 'Shops with invoice history or debt cannot be deleted.']);
             }
-
-            $routeId = $shop->route_id;
-
-            // Delete associated GPS location records if any
-            ShopGpsLocation::where('shop_id', $id)->delete();
-
-            // Delete shop
+            ShopGpsLocation::where('shop_id', $shop->id)->delete();
             $shop->delete();
-
-
-            return $this->successResponse(
-                ['id' => (int)$id],
-                'Shop deleted successfully',
-                200
-            );
-
-        } catch (Throwable $th) {
-            Log::error('MobileShopController destroy error: ' . $th->getMessage());
-            return $this->errorResponse(
-                'Failed to delete shop',
-                500,
-                $th->getMessage()
-            );
-        }
+        });
+        return $this->successResponse(['id' => $id], 'Shop deleted successfully');
     }
 
     /**
@@ -264,7 +261,7 @@ class MobileShopController extends Controller
                 return $this->errorResponse('Route ID (route_id / routeId) is required or user has no assigned route', 422);
             }
 
-            $shops = Shop::where('route_id', $routeId)
+            $shops = RepAccess::shops(Shop::query(), $request->user())->where('route_id', $routeId)
                 ->orderBy('id', 'desc')
                 ->get();
 
@@ -598,7 +595,7 @@ class MobileShopController extends Controller
     public function getShopTodaySales(Request $request, $id)
     {
         try {
-            $shop = Shop::find($id);
+            $shop = RepAccess::shops(Shop::query(), $request->user())->find($id);
             if (!$shop) {
                 return $this->errorResponse('Shop not found', 404);
             }
@@ -718,14 +715,50 @@ class MobileShopController extends Controller
     }
 
     /**
-     * Get shops with outstanding credit balance for mobile application.
+     * Get shops with outstanding credit balance for mobile and web portals.
      */
     public function getCreditShops(Request $request)
     {
         try {
-            $shops = Shop::where('current_credit_balance', '>', 0)
-                ->orderBy('current_credit_balance', 'desc')
-                ->get();
+            $query = RepAccess::shops(Shop::query(), $request->user())
+                ->with(self::SHOP_EAGER_RELATIONS)
+                ->where('current_credit_balance', '>', 0);
+
+            $branchId = $request->input('branch_id') ?? $request->input('branchId');
+            if ($branchId !== null && $branchId !== '' && strtoupper((string) $branchId) !== 'ALL') {
+                $query->whereHas('route', fn ($r) => $r->where('branch_id', (int) $branchId));
+            }
+
+            $routeId = $request->input('route_id') ?? $request->input('routeId');
+            if ($routeId !== null && $routeId !== '' && strtoupper((string) $routeId) !== 'ALL') {
+                $query->where('route_id', (int) $routeId);
+            }
+
+            $repId = $request->input('rep_id') ?? $request->input('repId');
+            if ($repId !== null && $repId !== '' && strtoupper((string) $repId) !== 'ALL') {
+                $repIdInt = (int) $repId;
+                $assignedRouteId = User::find($repIdInt)?->dsrProfile?->assigned_route_id;
+                $query->where(function ($q) use ($repIdInt, $assignedRouteId) {
+                    $q->whereHas('unpaidCreditSales', fn ($s) => $s->where('rep_id', $repIdInt))
+                        ->orWhereHas('route', fn ($r) => $r->where('assigned_referrer_id', $repIdInt))
+                        ->orWhere('created_by', $repIdInt);
+                    if ($assignedRouteId) {
+                        $q->orWhere('route_id', $assignedRouteId);
+                    }
+                });
+            }
+
+            if ($request->filled('search')) {
+                $search = $request->input('search');
+                $query->where(function ($q) use ($search) {
+                    $q->where('shop_name', 'like', "%{$search}%")
+                        ->orWhere('shop_code', 'like', "%{$search}%")
+                        ->orWhere('owner_name', 'like', "%{$search}%")
+                        ->orWhere('phone', 'like', "%{$search}%");
+                });
+            }
+
+            $shops = $query->orderBy('current_credit_balance', 'desc')->get();
 
             $formatted = $shops->map(fn($s) => $this->formatShop($s));
 

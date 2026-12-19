@@ -4,8 +4,15 @@ namespace App\Http\Controllers;
 
 use App\Http\Traits\ApiResponse;
 use App\Models\BankAccount;
+use App\Models\Branch;
+use App\Models\DailySettlement;
 use App\Models\DsrBankDeposit;
 use App\Models\DsrTrip;
+use App\Models\Expense;
+use App\Models\SalaryPayroll;
+use App\Models\Sale;
+use App\Models\SalePayment;
+use App\Services\BranchScope;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -23,10 +30,27 @@ class BankAccountController extends Controller
     public function index(Request $request)
     {
         try {
-            $query = BankAccount::withCount(['salePayments', 'dsrBankDeposits']);
+            $query = BankAccount::with('branch:id,name,code')->withCount(['salePayments', 'dsrBankDeposits']);
 
             if ($request->has('active') && ($request->active === '1' || $request->active === 'true')) {
                 $query->where('is_active', true);
+            }
+
+            if (($scopedBranchIds = BranchScope::branchIds($request->user())) !== null) {
+                $branchFilter = $request->query('branch_id');
+                if ($branchFilter !== null && is_numeric($branchFilter)) {
+                    BranchScope::ensureBranch($request->user(), $branchFilter);
+                    $query->where('branch_id', (int) $branchFilter);
+                } else {
+                    $query->whereIn('branch_id', $scopedBranchIds);
+                }
+            } elseif ($request->filled('branch_id')) {
+                $branchFilter = (string) $request->query('branch_id');
+                if ($branchFilter === 'shared' || $branchFilter === 'unassigned') {
+                    $query->whereNull('branch_id');
+                } elseif (is_numeric($branchFilter)) {
+                    $query->where('branch_id', (int) $branchFilter);
+                }
             }
 
             if ($request->filled('search')) {
@@ -60,13 +84,40 @@ class BankAccountController extends Controller
     /**
      * Get active bank accounts for quick dropdown selection (e.g., mobile apps & POS).
      */
-    public function getActiveAccounts()
+    public function getActiveAccounts(Request $request)
     {
         try {
-            $accounts = BankAccount::where('is_active', true)
-                ->orderBy('is_default', 'desc')
+            $user = $request->user() ?? $request->user('sanctum');
+            $query = BankAccount::with('branch:id,name,code')
+                ->where('is_active', true);
+
+            $scopedBranchIds = BranchScope::branchIds($user);
+            if ($scopedBranchIds === null && $user && $user->role === 'DSR_REP') {
+                $repBranchId = $user->dsrProfile?->branch_id ?? $user->branch_id;
+                if ($repBranchId !== null) {
+                    $scopedBranchIds = [(int) $repBranchId];
+                }
+            }
+
+            if ($scopedBranchIds !== null) {
+                $branchFilter = $request->query('branch_id');
+                if ($user && $user->isBranchAdmin() && $branchFilter !== null && is_numeric($branchFilter) && in_array((int) $branchFilter, $scopedBranchIds, true)) {
+                    $query->where('branch_id', (int) $branchFilter);
+                } else {
+                    $query->whereIn('branch_id', $scopedBranchIds);
+                }
+            } elseif ($request->filled('branch_id')) {
+                $branchFilter = (string) $request->query('branch_id');
+                if ($branchFilter === 'shared' || $branchFilter === 'unassigned') {
+                    $query->whereNull('branch_id');
+                } elseif (is_numeric($branchFilter)) {
+                    $query->where('branch_id', (int) $branchFilter);
+                }
+            }
+
+            $accounts = $query->orderBy('is_default', 'desc')
                 ->orderBy('bank_name', 'asc')
-                ->get(['id', 'bank_name', 'account_number', 'account_name', 'branch_name', 'is_default', 'current_balance']);
+                ->get(['id', 'branch_id', 'bank_name', 'account_number', 'account_name', 'branch_name', 'is_default', 'current_balance']);
 
             return $this->successResponse(
                 $accounts,
@@ -89,6 +140,7 @@ class BankAccountController extends Controller
     {
         try {
             $validated = $request->validate([
+                'branch_id'       => 'nullable|integer|exists:branches,id',
                 'bank_name'       => 'required|string|max:255',
                 'account_number'  => 'required|string|max:100|unique:bank_accounts,account_number',
                 'account_name'    => 'required|string|max:255',
@@ -110,6 +162,16 @@ class BankAccountController extends Controller
             }
 
             $user = $request->user();
+            if (($scopedBranchIds = BranchScope::branchIds($user)) !== null) {
+                if (isset($validated['branch_id'])) {
+                    BranchScope::ensureBranch($user, $validated['branch_id'], 'You can only create bank accounts for your assigned branch.');
+                    $validated['branch_id'] = (int) $validated['branch_id'];
+                } else {
+                    $validated['branch_id'] = $scopedBranchIds[0];
+                }
+            } else {
+                $validated['branch_id'] = $request->filled('branch_id') ? (int) $request->input('branch_id') : null;
+            }
             $validated['user_id'] = $user ? $user->id : null;
             $validated['is_default'] = $isDefault;
             $validated['is_active'] = $request->boolean('is_active', true);
@@ -122,10 +184,12 @@ class BankAccountController extends Controller
             DB::commit();
 
             return $this->successResponse(
-                $account,
+                $account->load('branch:id,name,code'),
                 'Agent bank account created successfully',
                 201
             );
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {
+            throw $he;
         } catch (ValidationException $ve) {
             Log::info($ve->getMessage());
             DB::rollBack();
@@ -147,10 +211,11 @@ class BankAccountController extends Controller
     /**
      * Display the specified bank account with details & summary.
      */
-    public function show($id)
+    public function show(Request $request, $id)
     {
         try {
             $account = BankAccount::with([
+                'branch:id,name,code',
                 'salePayments' => function ($q) {
                     $q->with('sale.shop')->latest()->limit(15);
                 },
@@ -165,6 +230,7 @@ class BankAccountController extends Controller
                     404
                 );
             }
+            BranchScope::ensureBranch($request->user(), $account->branch_id);
 
             $totalSalePayments = (float) $account->salePayments()->sum('amount');
             $totalDsrDeposits = (float) $account->dsrBankDeposits()->sum('amount');
@@ -177,6 +243,8 @@ class BankAccountController extends Controller
                     'total_transactions_count'     => $account->salePayments()->count() + $account->dsrBankDeposits()->count(),
                 ]
             ], 'Bank account retrieved successfully');
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {
+            throw $he;
         } catch (Throwable $th) {
             return $this->errorResponse(
                 'Failed to retrieve bank account',
@@ -200,8 +268,10 @@ class BankAccountController extends Controller
                     404
                 );
             }
+            BranchScope::ensureBranch($request->user(), $account->branch_id);
 
             $validated = $request->validate([
+                'branch_id'       => 'nullable|integer|exists:branches,id',
                 'bank_name'       => 'sometimes|required|string|max:255',
                 'account_number'  => [
                     'sometimes',
@@ -221,6 +291,20 @@ class BankAccountController extends Controller
                 'notes'           => 'nullable|string',
             ]);
 
+            foreach (['current_balance', 'opening_balance'] as $balanceField) {
+                if ($request->has($balanceField) && (int) round((float) $request->input($balanceField) * 100) !== (int) round((float) $account->$balanceField * 100)) {
+                    throw ValidationException::withMessages([$balanceField => 'Use ledger deposits or transfers to change bank balances.']);
+                }
+            }
+            unset($validated['current_balance'], $validated['opening_balance']);
+            if ($request->has('branch_id')) {
+                if (BranchScope::branchIds($request->user()) !== null) {
+                    BranchScope::ensureBranch($request->user(), $request->input('branch_id'), 'You cannot move a bank account to another branch.');
+                    $validated['branch_id'] = (int) $request->input('branch_id');
+                } else {
+                    $validated['branch_id'] = $request->filled('branch_id') ? (int) $request->input('branch_id') : null;
+                }
+            }
             DB::beginTransaction();
 
             if ($request->has('is_default') && $request->boolean('is_default')) {
@@ -232,9 +316,11 @@ class BankAccountController extends Controller
             DB::commit();
 
             return $this->successResponse(
-                $account,
+                $account->load('branch:id,name,code'),
                 'Bank account updated successfully'
             );
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {
+            throw $he;
         } catch (ValidationException $ve) {
             DB::rollBack();
             return $this->errorResponse(
@@ -255,7 +341,7 @@ class BankAccountController extends Controller
     /**
      * Remove the specified bank account.
      */
-    public function destroy($id)
+    public function destroy(Request $request, $id)
     {
         try {
             $account = BankAccount::find($id);
@@ -266,9 +352,20 @@ class BankAccountController extends Controller
                     404
                 );
             }
+            BranchScope::ensureBranch($request->user(), $account->branch_id);
 
             $paymentsCount = $account->salePayments()->count();
             $depositsCount = $account->dsrBankDeposits()->count();
+
+            if (\App\Models\GoodsReceivedNote::where('bank_account_id', $account->id)->exists()) {
+                return $this->errorResponse('Accounts linked to goods received notes must be deactivated instead of deleted.', 422);
+            }
+
+            $hasTransfers = \App\Models\BankFundTransfer::where('from_bank_account_id', $account->id)
+                ->orWhere('to_bank_account_id', $account->id)->exists();
+            if ($hasTransfers || (int) round((float) $account->current_balance * 100) !== 0) {
+                return $this->errorResponse('Accounts with balances or fund-transfer history must be deactivated instead of deleted.', 422);
+            }
 
             if ($paymentsCount > 0 || $depositsCount > 0) {
                 return $this->errorResponse(
@@ -283,6 +380,8 @@ class BankAccountController extends Controller
                 null,
                 'Bank account deleted successfully'
             );
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {
+            throw $he;
         } catch (Throwable $th) {
             return $this->errorResponse(
                 'Failed to delete bank account',
@@ -306,6 +405,7 @@ class BankAccountController extends Controller
                     404
                 );
             }
+            BranchScope::ensureBranch($request->user(), $account->branch_id);
 
             $newStatus = $request->has('is_active')
                 ? $request->boolean('is_active')
@@ -317,6 +417,8 @@ class BankAccountController extends Controller
                 $account,
                 'Bank account status updated to ' . ($newStatus ? 'ACTIVE' : 'INACTIVE')
             );
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {
+            throw $he;
         } catch (Throwable $th) {
             return $this->errorResponse(
                 'Failed to toggle bank account status',
@@ -329,7 +431,7 @@ class BankAccountController extends Controller
     /**
      * Set a bank account as default.
      */
-    public function setDefault($id)
+    public function setDefault(Request $request, $id)
     {
         try {
             $account = BankAccount::find($id);
@@ -340,10 +442,15 @@ class BankAccountController extends Controller
                     404
                 );
             }
+            BranchScope::ensureBranch($request->user(), $account->branch_id);
 
             DB::beginTransaction();
 
-            BankAccount::query()->update(['is_default' => false]);
+            if ($account->branch_id) {
+                BankAccount::where('branch_id', $account->branch_id)->update(['is_default' => false]);
+            } else {
+                BankAccount::query()->update(['is_default' => false]);
+            }
             $account->update([
                 'is_default' => true,
                 'is_active'  => true, // Default account must be active
@@ -355,6 +462,9 @@ class BankAccountController extends Controller
                 $account,
                 "{$account->bank_name} ({$account->account_number}) is now set as default"
             );
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {
+            DB::rollBack();
+            throw $he;
         } catch (Throwable $th) {
             DB::rollBack();
             return $this->errorResponse(
@@ -368,14 +478,181 @@ class BankAccountController extends Controller
     /**
      * Summary overview of all agent bank accounts and balances.
      */
-    public function getAccountSummary()
+    public function getAccountSummary(Request $request)
     {
         try {
-            $accounts = BankAccount::withCount(['salePayments', 'dsrBankDeposits'])->get();
+            $scopedBranchIds = BranchScope::branchIds($request->user());
+            $accounts = BankAccount::with('branch:id,name,code')->withCount(['salePayments', 'dsrBankDeposits'])
+                ->when($scopedBranchIds !== null, fn ($q) => $q->whereIn('branch_id', $scopedBranchIds))
+                ->get();
 
             $totalBalance = (float) $accounts->sum('current_balance');
             $activeCount = $accounts->where('is_active', true)->count();
             $defaultAccount = $accounts->firstWhere('is_default', true);
+
+            $grnCashByBranch = DB::table('grn_payment_postings')
+                ->join('goods_received_notes', 'goods_received_notes.id', '=', 'grn_payment_postings.goods_received_note_id')
+                ->where('grn_payment_postings.payment_method', 'CASH')
+                ->when($scopedBranchIds !== null, fn ($q) => $q->whereIn('goods_received_notes.branch_id', $scopedBranchIds))
+                ->groupBy('goods_received_notes.branch_id')
+                ->select('goods_received_notes.branch_id', DB::raw('SUM(grn_payment_postings.amount) as total_amount'))
+                ->get()
+                ->mapWithKeys(fn ($row) => [(string) $row->branch_id => round((float) $row->total_amount, 2)]);
+
+            $branches = Branch::when($scopedBranchIds !== null, fn ($q) => $q->whereIn('id', $scopedBranchIds))
+                ->orderBy('id', 'asc')->get(['id', 'name', 'code', 'opening_cash_in_hand']);
+
+            $cashSalesByBranch = [];
+            $creditCashByBranch = [];
+            $saleDatesWithRecords = [];
+
+            $completedSales = Sale::with([
+                'rep.dsrProfile:user_id,branch_id',
+                'shop.route:id,branch_id',
+                'payments' => fn ($q) => $q->where('status', '!=', 'REJECTED')->where('payment_type', 'CASH'),
+            ])->where('status', 'COMPLETED')->get(['id', 'branch_id', 'rep_id', 'shop_id', 'sale_date', 'payment_type', 'paid_amount']);
+
+            foreach ($completedSales as $sale) {
+                $saleBranchId = (int) ($sale->branch_id ?: $sale->rep?->dsrProfile?->branch_id ?: $sale->shop?->route?->branch_id ?: 0);
+                if ($scopedBranchIds !== null && !in_array($saleBranchId, $scopedBranchIds, true)) {
+                    continue;
+                }
+                $branchKey = (string) ($saleBranchId ?: 'unassigned');
+                if ($sale->rep_id && $sale->sale_date) {
+                    $saleDatesWithRecords[$sale->rep_id . '|' . $sale->sale_date->format('Y-m-d')] = true;
+                }
+                if ($sale->payments->isNotEmpty()) {
+                    $cashSalesByBranch[$branchKey] = ($cashSalesByBranch[$branchKey] ?? 0.0)
+                        + (float) $sale->payments->where('notes', '!=', 'Credit collection')->sum('amount');
+                    $creditCashByBranch[$branchKey] = ($creditCashByBranch[$branchKey] ?? 0.0)
+                        + (float) $sale->payments->where('notes', 'Credit collection')->sum('amount');
+                } elseif (strtoupper((string) $sale->payment_type) === 'CASH' && (float) $sale->paid_amount > 0) {
+                    $cashSalesByBranch[$branchKey] = ($cashSalesByBranch[$branchKey] ?? 0.0) + (float) $sale->paid_amount;
+                }
+            }
+
+            // Include standalone credit collection payments made on older invoices on days without new sales
+            $creditSettlementDates = SalePayment::with('sale:id,rep_id')
+                ->where('status', '!=', 'REJECTED')
+                ->where('payment_type', 'CASH')
+                ->where('notes', 'Credit collection')
+                ->whereNotNull('payment_date')
+                ->get(['id', 'sale_id', 'collected_by', 'payment_date']);
+            foreach ($creditSettlementDates as $cp) {
+                $cpDate = $cp->payment_date->format('Y-m-d');
+                if ($cp->collected_by) {
+                    $saleDatesWithRecords[$cp->collected_by . '|' . $cpDate] = true;
+                }
+                if ($cp->sale?->rep_id) {
+                    $saleDatesWithRecords[$cp->sale->rep_id . '|' . $cpDate] = true;
+                }
+            }
+
+            // Fallback for manual settlement snapshots that have no underlying Sale rows
+            $settlements = DailySettlement::with('rep.dsrProfile:user_id,branch_id')
+                ->get(['id', 'rep_id', 'settlement_date', 'total_cash_collected', 'total_credit_collected']);
+            foreach ($settlements as $settlement) {
+                $dsBranchId = (int) ($settlement->rep?->dsrProfile?->branch_id ?: 0);
+                if ($scopedBranchIds !== null && !in_array($dsBranchId, $scopedBranchIds, true)) {
+                    continue;
+                }
+                $dateKey = $settlement->rep_id . '|' . $settlement->settlement_date->format('Y-m-d');
+                if (isset($saleDatesWithRecords[$dateKey])) {
+                    continue;
+                }
+                $branchKey = (string) ($dsBranchId ?: 'unassigned');
+                $cashSalesByBranch[$branchKey] = ($cashSalesByBranch[$branchKey] ?? 0.0) + (float) ($settlement->total_cash_collected ?? 0);
+                $creditCashByBranch[$branchKey] = ($creditCashByBranch[$branchKey] ?? 0.0) + (float) ($settlement->total_credit_collected ?? 0);
+            }
+
+            $cashDepositedByBranch = [];
+            $cashDeposits = DsrBankDeposit::with(['bankAccount:id,branch_id', 'rep.dsrProfile:user_id,branch_id'])
+                ->where('status', '!=', 'REJECTED')
+                ->get(['id', 'bank_account_id', 'branch_id', 'rep_id', 'amount']);
+            foreach ($cashDeposits as $deposit) {
+                $depBranchId = (int) ($deposit->branch_id ?: $deposit->rep?->dsrProfile?->branch_id ?: $deposit->bankAccount?->branch_id ?: 0);
+                if ($scopedBranchIds !== null && !in_array($depBranchId, $scopedBranchIds, true)) {
+                    continue;
+                }
+                $branchKey = (string) ($depBranchId ?: 'unassigned');
+                $cashDepositedByBranch[$branchKey] = ($cashDepositedByBranch[$branchKey] ?? 0.0) + (float) $deposit->amount;
+            }
+
+            $expenseCashByBranch = [];
+            $cashExpenses = Expense::where('payment_method', 'CASH')
+                ->when($scopedBranchIds !== null, fn ($q) => $q->whereIn('branch_id', $scopedBranchIds))
+                ->get(['id', 'branch_id', 'amount']);
+            foreach ($cashExpenses as $expense) {
+                $expBranchId = (int) ($expense->branch_id ?: 0);
+                $branchKey = (string) ($expBranchId ?: 'unassigned');
+                $expenseCashByBranch[$branchKey] = round(($expenseCashByBranch[$branchKey] ?? 0.0) + (float) $expense->amount, 2);
+            }
+
+            $payrollCashByBranch = [];
+            $cashPayrolls = SalaryPayroll::with('referrer.dsrProfile:id,user_id,branch_id')
+                ->where('payment_status', 'DISBURSED')
+                ->where('payment_method', 'CASH')
+                ->get(['id', 'referrer_id', 'payment_branch_id', 'net_payable']);
+            foreach ($cashPayrolls as $cashPayroll) {
+                $payBranchId = (int) ($cashPayroll->payment_branch_id ?: $cashPayroll->referrer?->dsrProfile?->branch_id ?: 0);
+                if ($scopedBranchIds !== null && !in_array($payBranchId, $scopedBranchIds, true)) {
+                    continue;
+                }
+                $branchKey = (string) ($payBranchId ?: 'unassigned');
+                $payrollCashByBranch[$branchKey] = round(($payrollCashByBranch[$branchKey] ?? 0.0) + (float) $cashPayroll->net_payable, 2);
+            }
+
+            $currentCashByBranch = [];
+            $branchSummary = $branches->map(function ($branch) use (
+                $accounts,
+                $grnCashByBranch,
+                $cashSalesByBranch,
+                $creditCashByBranch,
+                $cashDepositedByBranch,
+                $expenseCashByBranch,
+                $payrollCashByBranch,
+                &$currentCashByBranch
+            ) {
+                $branchAccounts = $accounts->where('branch_id', $branch->id);
+                $key = (string) $branch->id;
+                $openingCash = round((float) ($branch->opening_cash_in_hand ?? 0), 2);
+                $cashSales = round((float) ($cashSalesByBranch[$key] ?? 0), 2);
+                $creditCash = round((float) ($creditCashByBranch[$key] ?? 0), 2);
+                $grnCash = round((float) ($grnCashByBranch->get($key) ?? 0), 2);
+                $depositedToBank = round((float) ($cashDepositedByBranch[$key] ?? 0), 2);
+                $expenseCash = round((float) ($expenseCashByBranch[$key] ?? 0), 2);
+                $payrollCash = round((float) ($payrollCashByBranch[$key] ?? 0), 2);
+                $cashInHand = round($openingCash + $cashSales + $creditCash - $grnCash - $depositedToBank - $expenseCash - $payrollCash, 2);
+                $currentCashByBranch[$key] = $cashInHand;
+
+                return [
+                    'branch_id'              => $branch->id,
+                    'branch_name'            => $branch->name,
+                    'branch_code'            => $branch->code,
+                    'bank_accounts_count'    => $branchAccounts->count(),
+                    'bank_balance'           => round((float) $branchAccounts->sum('current_balance'), 2),
+                    'opening_cash_in_hand'   => $openingCash,
+                    'cash_sales_collected'   => $cashSales,
+                    'credit_cash_collected'  => $creditCash,
+                    'grn_cash_payments'      => $grnCash,
+                    'cash_deposited_to_bank' => $depositedToBank,
+                    'expense_cash_payments'  => $expenseCash,
+                    'payroll_cash_payments'  => $payrollCash,
+                    'current_cash_in_hand'   => $cashInHand,
+                ];
+            })->values();
+
+            $unassignedCashInHand = round(
+                (float) ($cashSalesByBranch['unassigned'] ?? 0)
+                + (float) ($creditCashByBranch['unassigned'] ?? 0)
+                - (float) ($cashDepositedByBranch['unassigned'] ?? 0)
+                - (float) ($expenseCashByBranch['unassigned'] ?? 0)
+                - (float) ($payrollCashByBranch['unassigned'] ?? 0),
+                2
+            );
+            $totalCashInHand = round(collect($currentCashByBranch)->sum() + $unassignedCashInHand, 2);
+
+            $unassignedAccounts = $accounts->whereNull('branch_id');
 
             $accountDetails = $accounts->map(function ($acc) {
                 $salePaymentsSum = (float) $acc->salePayments()->sum('amount');
@@ -383,6 +660,8 @@ class BankAccountController extends Controller
 
                 return [
                     'id'                     => $acc->id,
+                    'branch_id'              => $acc->branch_id,
+                    'branch'                 => $acc->branch,
                     'bank_name'              => $acc->bank_name,
                     'account_number'         => $acc->account_number,
                     'account_name'           => $acc->account_name,
@@ -399,12 +678,24 @@ class BankAccountController extends Controller
             });
 
             return $this->successResponse([
-                'total_accounts_count' => $accounts->count(),
-                'active_accounts_count'=> $activeCount,
-                'total_balance'        => $totalBalance,
-                'currency'             => 'LKR',
-                'default_account'      => $defaultAccount,
-                'accounts'             => $accountDetails,
+                'total_accounts_count'           => $accounts->count(),
+                'active_accounts_count'          => $activeCount,
+                'total_balance'                  => $totalBalance,
+                'grn_cash_payments'              => (float) $grnCashByBranch->sum(),
+                'grn_cash_payments_by_branch'    => $grnCashByBranch->toArray(),
+                'expense_cash_payments'          => round((float) array_sum($expenseCashByBranch), 2),
+                'expense_cash_payments_by_branch'=> $expenseCashByBranch,
+                'payroll_cash_payments'          => round((float) array_sum($payrollCashByBranch), 2),
+                'payroll_cash_payments_by_branch'=> $payrollCashByBranch,
+                'current_cash_in_hand'           => $totalCashInHand,
+                'current_cash_in_hand_by_branch' => $currentCashByBranch,
+                'unassigned_cash_in_hand'        => $unassignedCashInHand,
+                'unassigned_bank_accounts_count' => $unassignedAccounts->count(),
+                'unassigned_bank_balance'        => round((float) $unassignedAccounts->sum('current_balance'), 2),
+                'branch_summary'                 => $branchSummary,
+                'currency'                       => 'LKR',
+                'default_account'                => $defaultAccount,
+                'accounts'                       => $accountDetails,
             ], 'Agent bank accounts summary retrieved successfully');
         } catch (Throwable $th) {
             return $this->errorResponse(
@@ -421,8 +712,16 @@ class BankAccountController extends Controller
     public function recordDeposit(Request $request)
     {
         try {
+            if (!$request->has('branch_id')) {
+                $aliasBranchId = $request->input('source_branch_id') ?? $request->input('sourceBranchId') ?? $request->input('branchId');
+                if ($aliasBranchId !== null && $aliasBranchId !== '') {
+                    $request->merge(['branch_id' => $aliasBranchId]);
+                }
+            }
             $validated = $request->validate([
+                'request_key' => 'nullable|uuid',
                 'bank_account_id'      => 'required|integer|exists:bank_accounts,id',
+                'branch_id'            => 'nullable|integer|exists:branches,id',
                 'amount'               => 'required|numeric|min:0.01',
                 'deposit_date'         => 'nullable|date',
                 'slip_reference'       => 'nullable|string|max:255',
@@ -452,11 +751,34 @@ class BankAccountController extends Controller
 
             DB::beginTransaction();
 
-            $account = BankAccount::findOrFail($validated['bank_account_id']);
+            $account = BankAccount::whereKey($validated['bank_account_id'])->lockForUpdate()->firstOrFail();
+            BranchScope::ensureBranch($request->user(), $account->branch_id);
+            if (!empty($validated['branch_id'])) {
+                BranchScope::ensureBranch($request->user(), $validated['branch_id']);
+            }
+            if (!$account->is_active) {
+                throw ValidationException::withMessages(['bank_account_id' => 'Use an active bank account.']);
+            }
+            if (!empty($validated['request_key'])) {
+                $existing = DsrBankDeposit::where('request_key', $validated['request_key'])->first();
+                if ($existing) {
+                    if ($existing->rep_id !== $request->user()->id || (int) $existing->bank_account_id !== (int) $account->id
+                        || (int) round((float) $existing->amount * 100) !== (int) round((float) $validated['amount'] * 100)) {
+                        throw ValidationException::withMessages(['request_key' => 'This request key belongs to another deposit.']);
+                    }
+                    DB::commit();
+                    return $this->successResponse(['deposit' => $existing->load(['bankAccount', 'branch']), 'updated_balance' => (float) $account->current_balance], 'Deposit already recorded', 201);
+                }
+            }
             $user = $request->user();
+            $sourceBranchId = !empty($validated['branch_id'])
+                ? (int) $validated['branch_id']
+                : ($account->branch_id ? (int) $account->branch_id : BranchScope::branchId($user));
 
             $deposit = DsrBankDeposit::create([
+                'request_key' => $validated['request_key'] ?? null,
                 'bank_account_id'     => $account->id,
+                'branch_id'           => $sourceBranchId,
                 'rep_id'              => $user ? $user->id : null,
                 'dsr_trip_id'         => $validated['dsr_trip_id'] ?? null,
                 'daily_settlement_id' => $validated['daily_settlement_id'] ?? null,
@@ -483,9 +805,11 @@ class BankAccountController extends Controller
             DB::commit();
 
             return $this->successResponse([
-                'deposit'         => $deposit->load('bankAccount'),
+                'deposit'         => $deposit->load(['bankAccount', 'branch']),
                 'updated_balance' => (float) $account->fresh()->current_balance,
             ], 'Deposit recorded successfully into ' . $account->bank_name, 201);
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {
+            throw $he;
         } catch (ValidationException $ve) {
             DB::rollBack();
             return $this->errorResponse('Validation failed', 422, $ve->errors());

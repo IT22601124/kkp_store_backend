@@ -12,6 +12,7 @@ use App\Models\StockRequest;
 use App\Models\StockTransfer;
 use App\Models\StockTransferItem;
 use App\Models\User;
+use App\Services\BranchScope;
 use App\Traits\FirebaseNotification;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -29,10 +30,17 @@ class RepStockController extends Controller
     public function index(Request $request)
     {
         try {
-            $query = RepStock::with(['rep', 'items.item']);
+            $query = RepStock::with(['rep.dsrProfile.branch', 'items.item']);
 
-            if ($request->has('rep_id')) {
-                $query->where('rep_id', $request->query('rep_id'));
+            if ($request->user()->role === 'DSR_REP') {
+                $query->where('rep_id', $request->user()->id);
+            } else {
+                if (($scopedBranchIds = BranchScope::branchIds($request->user())) !== null) {
+                    $query->whereHas('rep.dsrProfile', fn ($q) => $q->whereIn('branch_id', $scopedBranchIds));
+                }
+                if ($request->has('rep_id')) {
+                    $query->where('rep_id', $request->query('rep_id'));
+                }
             }
 
             if ($request->has('status')) {
@@ -58,8 +66,10 @@ class RepStockController extends Controller
     /**
      * Get stock balances for a specific rep.
      */
-    public function getByRep($repId)
+    public function getByRep(Request $request, $repId)
     {
+        abort_if($request->user()->role === 'DSR_REP' && (int) $repId !== $request->user()->id, 404);
+        BranchScope::ensureRep($request->user(), (int) $repId);
         try {
             $repStocks = RepStock::where('rep_id', $repId)
                 ->with(['rep', 'items.item'])
@@ -129,14 +139,16 @@ class RepStockController extends Controller
     /**
      * Display details for a specific rep stock record.
      */
-    public function show($id)
+    public function show(Request $request, $id)
     {
         try {
-            $repStock = RepStock::with(['rep', 'items.item'])->find($id);
+            $repStock = RepStock::with(['rep.dsrProfile', 'items.item'])
+                ->when($request->user()->role === 'DSR_REP', fn ($q) => $q->where('rep_id', $request->user()->id))->find($id);
 
             if (!$repStock) {
                 return $this->errorResponse('Rep stock record not found', 404);
             }
+            BranchScope::ensureBranch($request->user(), $repStock->rep?->dsrProfile?->branch_id);
 
             return $this->successResponse(
                 $repStock,
@@ -157,6 +169,8 @@ class RepStockController extends Controller
      */
     public function issueStockForRep(Request $request)
     {
+     Log::info('fffffffffffff',$request->all());   
+        abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN']), 403);
         try {
             $validator = Validator::make($request->all(), [
                 'request_id' => 'nullable|integer',
@@ -173,151 +187,15 @@ class RepStockController extends Controller
                 return $this->errorResponse('Validation failed', 422, $validator->errors()->first());
             }
 
-            $user = $request->user();
+            $request->validate(['request_id' => 'nullable|integer|exists:stock_requests,id', 'request_key' => 'nullable|uuid']);
             $requestId = $request->input('request_id');
-            $stockRequest = null;
-            if ($requestId) {
-                $stockRequest = StockRequest::find($requestId);
-            }
-
-            $rep_id = $stockRequest ? $stockRequest->rep_id : ($request->input('to_referrer_id') ?? $request->input('rep_id') ?? 1);
-            $branch_id = $stockRequest ? ($stockRequest->branch_id ?? 1) : ($request->input('from_branch_id') ?? 1);
-
-            if ($stockRequest) {
-                try {
-                    $stockRequest->status = 'APPROVED';
-                    $stockRequest->save();
-                } catch (Throwable $th) {
-                    Log::info('err updating stock request status', [$th]);
-                }
-            } else {
-                $requestCode = 'REQ-' . date('Ymd') . '-' . str_pad(StockRequest::count() + 1, 4, '0', STR_PAD_LEFT);
-                $stockRequest = StockRequest::create([
-                    'request_code' => $requestCode,
-                    'branch_id' => $branch_id,
-                    'rep_id' => $rep_id,
-                    'request_date' => now(),
-                    'status' => 'APPROVED',
-                    'notes' => 'Direct Stock Issuance from Web Portal',
-                ]);
-            }
-            $repStock = DB::transaction(function () use ($request, $stockRequest, $user, $rep_id, $branch_id) {
-                // 1. Update stock_requests status to APPROVED
-             
-
-
-                // 2. Pre-calculate totals and line items
-                $totalValue = 0;
-                $lineDetails = [];
-
-                foreach ($request->items as $itemData) {
-                    $item = Item::findOrFail($itemData['item_id']);
-                    $qty = (int) $itemData['quantity'];
-                    $unitPrice = (float) $item->selling_price;
-                    $subtotal = $qty * $unitPrice;
-                    $totalValue += $subtotal;
-
-                    $lineDetails[] = [
-                        'item' => $item,
-                        'qty' => $qty,
-                        'unitPrice' => $unitPrice,
-                        'subtotal' => $subtotal,
-                        'batch_number' => $itemData['batch_number'] ?? null,
-                    ];
-                }
-
-                // 3. Create Stock Transfer audit header
-                $transferCode = 'TRF-' . str_pad(StockTransfer::count() + 1, 5, '0', STR_PAD_LEFT);
-                $stockTransfer = StockTransfer::create([
-                    'transfer_code' => $transferCode,
-                    'from_branch_id' => $branch_id,
-                    'to_referrer_id' => $rep_id,
-                    'transfer_date' => now(),
-                    'status' => 'ISSUED',
-                    'total_value' => $totalValue,
-                    'notes' => 'Stock issued for Request #' . $stockRequest->request_code,
-                ]);
-
-                // 4. Update Main Warehouse Stock & Movement Audit Logs
-                foreach ($lineDetails as $line) {
-                    $item = $line['item'];
-                    $qty = $line['qty'];
-                    $batchNum = $line['batch_number'] ?? null;
-
-                    $stockQuery = Stock::where('branch_id', $branch_id)
-                        ->whereNull('referrer_id')
-                        ->where('item_id', $item->id);
-
-                    if ($batchNum) {
-                        $mainStock = (clone $stockQuery)->where('batch_number', $batchNum)->first()
-                            ?? (clone $stockQuery)->where('quantity', '>', 0)->first()
-                            ?? $stockQuery->first();
-                    } else {
-                        $mainStock = (clone $stockQuery)->where('quantity', '>', 0)->first()
-                            ?? $stockQuery->first();
-                    }
-
-                    if (!$mainStock) {
-                        $mainStock = Stock::create([
-                            'branch_id' => $branch_id,
-                            'referrer_id' => null,
-                            'item_id' => $item->id,
-                            'batch_number' => $batchNum,
-                            'quantity' => 0,
-                            'unit_cost' => $item->purchase_price,
-                            'unit_price' => $item->selling_price,
-                            'total_value' => 0.00,
-                        ]);
-                    }
-
-                    $sourceQtyBefore = $mainStock->quantity;
-                    $mainStock->quantity -= $qty;
-                    $mainStock->total_value = $mainStock->quantity * $mainStock->unit_price;
-                    $mainStock->save();
-
-                    StockTransferItem::create([
-                        'stock_transfer_id' => $stockTransfer->id,
-                        'item_id' => $item->id,
-                        'batch_number' => $batchNum ?? $mainStock->batch_number,
-                        'quantity' => $qty,
-                        'unit_price' => $line['unitPrice'],
-                        'subtotal' => $line['subtotal'],
-                    ]);
-
-                    StockMovement::create([
-                        'stock_id' => $mainStock->id,
-                        'item_id' => $item->id,
-                        'branch_id' => $branch_id,
-                        'referrer_id' => null,
-                        'movement_type' => 'TRANSFER_OUT',
-                        'quantity_before' => $sourceQtyBefore,
-                        'quantity_change' => -$qty,
-                        'quantity_after' => $mainStock->quantity,
-                        'reference_type' => StockTransfer::class,
-                        'reference_id' => $stockTransfer->id,
-                        'performed_by' => $user->name ?? 'Branch Supervisor',
-                        'notes' => "Stock issued to Rep #{$rep_id} for Request #{$stockRequest->request_code}",
-                    ]);
-                }
-
-                // 5. Create RepStock and AcceptedRequestItem records
-                $repStock = RepStock::create([
-                    'rep_id' => $rep_id,
-                    'total_value' => $totalValue,
-                    'status' => 'APPROVED',
-                ]);
-
-                foreach ($lineDetails as $line) {
-                    AcceptedRequestItem::create([
-                        'rep_stock_id' => $repStock->id,
-                        'item_id' => $line['item']->id,
-                        'quantity' => $line['qty'],
-                        'batch_number' => $line['batch_number'],
-                    ]);
-                }
-
-                return $repStock->load(['rep', 'items.item']);
-            });
+            $stockRequest = $requestId ? StockRequest::findOrFail($requestId) : null;
+            $rep_id = (int) ($stockRequest?->rep_id ?? $request->input('to_referrer_id') ?? $request->input('rep_id'));
+            $branch_id = (int) ($stockRequest?->branch_id ?? $request->input('from_branch_id'));
+            BranchScope::ensureBranch($request->user(), $branch_id);
+            BranchScope::ensureRep($request->user(), $rep_id);
+            [$repStock] = app(\App\Services\StockIssuance::class)->issue($branch_id, $rep_id,
+                $request->input('items'), $request->user(), $requestId ? (int) $requestId : null, $request->input('request_key'));
 
             // Dispatch Firebase Push Notification to the Sales Rep
             try {
@@ -362,9 +240,14 @@ class RepStockController extends Controller
             } catch (Throwable $notifError) {
                 Log::warning('[RepStockController] Firebase notification dispatch error during stock issuance: ' . $notifError->getMessage());
             }
+            Log::info("[RepStockController] Stock issued to Rep #{$rep_id} successfully. RepStock ID: {$repStock->id}");
 
             return $this->successResponse($repStock, 'Stock issued to rep successfully', 200);
         } catch (Throwable $th) {
+            Log::error('[RepStockController] Validation or Model Not Found error during stock issuance: ' . $th->getMessage());
+            throw $th;
+        } catch (Throwable $th) {
+            Log::error('[RepStockController] Error issuing stock to rep: ' . $th->getMessage());
             return $this->errorResponse('Failed to issue stock to rep: ' . $th->getMessage(), 500);
         }
     }

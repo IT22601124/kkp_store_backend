@@ -19,6 +19,7 @@ class Branch extends Model
         'code',
         'address',
         'total_warehouse_stock_value',
+        'opening_cash_in_hand',
     ];
 
     /**
@@ -30,6 +31,7 @@ class Branch extends Model
     {
         return [
             'total_warehouse_stock_value' => 'decimal:2',
+            'opening_cash_in_hand' => 'decimal:2',
         ];
     }
 
@@ -39,5 +41,23 @@ class Branch extends Model
     public function stocks()
     {
         return $this->hasMany(Stock::class, 'branch_id');
+    }
+
+    /**
+     * Get the agency bank accounts assigned to the branch.
+     */
+    public function bankAccounts()
+    {
+        return $this->hasMany(BankAccount::class, 'branch_id');
+    }
+
+    /**
+     * Get the branch admin users assigned to the branch.
+     */
+    public function branchAdmins()
+    {
+        return $this->belongsToMany(User::class, 'branch_user')
+            ->where('users.role', 'BRANCH_ADMIN')
+            ->withTimestamps();
     }
 }

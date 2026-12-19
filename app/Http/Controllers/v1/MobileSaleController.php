@@ -4,99 +4,28 @@ namespace App\Http\Controllers\v1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
+use App\Jobs\SendRepBroadcastNotification;
 use App\Models\BankAccount;
 use App\Models\DailySettlement;
 use App\Models\DailySettlementItem;
 use App\Models\DsrBankDeposit;
-use App\Models\Item;
+use App\Models\NotificationBroadcast;
+use App\Models\NotificationDelivery;
+use App\Models\RepNotification;
 use App\Models\Sale;
-use App\Models\SaleItem;
 use App\Models\SalePayment;
 use App\Models\Shop;
+use App\Models\User;
+use App\Services\BranchScope;
+use App\Services\RepAccess;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 use Throwable;
 
 class MobileSaleController extends Controller
 {
     use ApiResponse;
-
-    /**
-     * Resolve slip image path from file upload, base64 data, or pre-uploaded path.
-     */
-    protected function resolveSlipPath(Request $request, ?array $paymentItem = null): ?string
-    {
-        // 1. Check payment-specific file
-        if ($paymentItem && !empty($paymentItem['slip_file'])) {
-            $file = $paymentItem['slip_file'];
-            if ($file instanceof \Illuminate\Http\UploadedFile && $file->isValid()) {
-                return $file->store('bank_slips', 'public');
-            }
-        }
-
-        // 2. Check top-level files across common field names
-        $file = $request->file('bank_slip')
-            ?? $request->file('slip_image')
-            ?? $request->file('slip')
-            ?? $request->file('image');
-
-        if ($file && $file->isValid()) {
-            return $file->store('bank_slips', 'public');
-        }
-
-        // 3. Check payment-specific string (base64 or path)
-        if ($paymentItem) {
-            $pSlip = $paymentItem['slip_image'] ?? $paymentItem['bank_slip'] ?? $paymentItem['slip'] ?? null;
-            if (is_string($pSlip) && trim($pSlip) !== '') {
-                $pSlip = trim($pSlip);
-                if (preg_match('/^data:image\/(\w+);base64,/', $pSlip, $type)) {
-                    $raw = substr($pSlip, strpos($pSlip, ',') + 1);
-                    $decoded = base64_decode($raw);
-                    if ($decoded !== false) {
-                        $ext = strtolower($type[1]) === 'jpeg' ? 'jpg' : strtolower($type[1]);
-                        $path = 'bank_slips/' . uniqid('slip_', true) . '.' . $ext;
-                        Storage::disk('public')->put($path, $decoded);
-                        return $path;
-                    }
-                } elseif (strlen($pSlip) > 200 && base64_decode($pSlip, true)) {
-                    $decoded = base64_decode($pSlip);
-                    $path = 'bank_slips/' . uniqid('slip_', true) . '.jpg';
-                    Storage::disk('public')->put($path, $decoded);
-                    return $path;
-                }
-                return $pSlip;
-            }
-        }
-
-        // 4. Check top-level string input
-        $input = $request->input('bank_slip')
-            ?? $request->input('slip_image')
-            ?? $request->input('slip');
-
-        if (is_string($input) && trim($input) !== '') {
-            $input = trim($input);
-            if (preg_match('/^data:image\/(\w+);base64,/', $input, $type)) {
-                $raw = substr($input, strpos($input, ',') + 1);
-                $decoded = base64_decode($raw);
-                if ($decoded !== false) {
-                    $ext = strtolower($type[1]) === 'jpeg' ? 'jpg' : strtolower($type[1]);
-                    $path = 'bank_slips/' . uniqid('slip_', true) . '.' . $ext;
-                    Storage::disk('public')->put($path, $decoded);
-                    return $path;
-                }
-            } elseif (strlen($input) > 200 && base64_decode($input, true)) {
-                $decoded = base64_decode($input);
-                $path = 'bank_slips/' . uniqid('slip_', true) . '.jpg';
-                Storage::disk('public')->put($path, $decoded);
-                return $path;
-            }
-            return $input;
-        }
-
-        return null;
-    }
 
     /** List sales belonging to the authenticated rep. */
     public function index(Request $request)
@@ -114,6 +43,12 @@ class MobileSaleController extends Controller
                 $query->whereDate('sale_date', $dateVal);
             }
 
+            if ($request->filled('start_date') || $request->filled('date_from')) {
+                $query->whereDate('sale_date', '>=', $request->query('start_date') ?? $request->query('date_from'));
+            }
+            if ($request->filled('end_date') || $request->filled('date_to')) {
+                $query->whereDate('sale_date', '<=', $request->query('end_date') ?? $request->query('date_to'));
+            }
             if ($request->has('shop_id')) {
                 $query->where('shop_id', $request->query('shop_id'));
             }
@@ -129,6 +64,8 @@ class MobileSaleController extends Controller
             $sales = $query->orderBy('id', 'desc')->get();
 
             return $this->successResponse($sales, 'Mobile sales retrieved successfully');
+        } catch (\Illuminate\Validation\ValidationException | \Illuminate\Database\Eloquent\ModelNotFoundException | \Symfony\Component\HttpKernel\Exception\HttpException $th) {
+            throw $th;
         } catch (Throwable $th) {
             return $this->errorResponse('Failed to retrieve mobile sales', 500, $th->getMessage());
         }
@@ -152,6 +89,12 @@ class MobileSaleController extends Controller
                 $query->where('rep_id', $repId);
             }
 
+            if ($request->filled('start_date') || $request->filled('date_from')) {
+                $query->whereDate('sale_date', '>=', $request->query('start_date') ?? $request->query('date_from'));
+            }
+            if ($request->filled('end_date') || $request->filled('date_to')) {
+                $query->whereDate('sale_date', '<=', $request->query('end_date') ?? $request->query('date_to'));
+            }
             if ($request->has('shop_id')) {
                 $query->where('shop_id', $request->query('shop_id'));
             }
@@ -184,6 +127,8 @@ class MobileSaleController extends Controller
                 'summary' => $summary,
                 'sales' => $sales,
             ], 'Today sales retrieved successfully', 200);
+        } catch (\Illuminate\Validation\ValidationException | \Illuminate\Database\Eloquent\ModelNotFoundException | \Symfony\Component\HttpKernel\Exception\HttpException $th) {
+            throw $th;
         } catch (Throwable $th) {
             return $this->errorResponse('Failed to retrieve today sales', 500, $th->getMessage());
         }
@@ -192,195 +137,8 @@ class MobileSaleController extends Controller
     /** Store a new sale created by mobile rep with optional split payments. */
     public function store(Request $request)
     {
-        $validator = Validator::make($request->all(), [
-            'shop_id' => 'nullable|integer|exists:shops,id',
-            'dsr_trip_id' => 'nullable|integer|exists:dsr_trips,id',
-            'sale_date' => 'nullable|date',
-            'payment_type' => 'nullable|string|in:CASH,CREDIT,CHEQUE,ONLINE,CARD,SPLIT,BANK_TRANSFER,TRANSFER',
-            'status' => 'nullable|string|in:PENDING,COMPLETED,CANCELLED',
-            'discount' => 'nullable|numeric|min:0',
-            'tax' => 'nullable|numeric|min:0',
-            'paid_amount' => 'nullable|numeric|min:0',
-            'notes' => 'nullable|string',
-            'items' => 'required|array|min:1',
-            'items.*.item_id' => 'required|integer|exists:items,id',
-            'items.*.quantity' => 'required|integer|min:1',
-            'items.*.unit_price' => 'nullable|numeric|min:0',
-            'items.*.discount' => 'nullable|numeric|min:0',
-            'items.*.batch_number' => 'nullable|string',
-            'bank_account_id' => 'nullable|integer|exists:bank_accounts,id',
-            'reference_number' => 'nullable|string',
-            'bank_slip' => 'nullable',
-            'slip_image' => 'nullable',
-            'payments' => 'nullable|array',
-            'payments.*.bank_account_id' => 'nullable|integer|exists:bank_accounts,id',
-            'payments.*.payment_type' => 'required_with:payments|string|in:CASH,CREDIT,CHEQUE,ONLINE,CARD,BANK_TRANSFER,TRANSFER',
-            'payments.*.amount' => 'required_with:payments|numeric|min:0',
-            'payments.*.reference_number' => 'nullable|string',
-            'payments.*.payment_date' => 'nullable|date',
-            'payments.*.notes' => 'nullable|string',
-            'payments.*.slip_image' => 'nullable',
-            'payments.*.bank_slip' => 'nullable',
-        ]);
-
-        if ($validator->fails()) {
-            return $this->errorResponse('Validation failed', 422, $validator->errors()->first());
-        }
-
-        try {
-            $rep = $request->user();
-            $rep->loadMissing('dsrProfile.branch');
-            $branchId = $request->input('branch_id') ?? ($rep->dsrProfile?->branch_id ?? null);
-            $globalSlipPath = $this->resolveSlipPath($request);
-
-            $sale = DB::transaction(function () use ($request, $rep, $branchId, $globalSlipPath) {
-                $lineDetails = [];
-                $calculatedSubtotal = 0;
-
-                foreach ($request->items as $itemData) {
-                    $item = Item::findOrFail($itemData['item_id']);
-                    $qty = (int) $itemData['quantity'];
-                    $unitPrice = isset($itemData['unit_price']) ? (float) $itemData['unit_price'] : (float) $item->selling_price;
-                    $itemDiscount = isset($itemData['discount']) ? (float) $itemData['discount'] : 0.00;
-                    $lineSubtotal = ($qty * $unitPrice) - $itemDiscount;
-
-                    $calculatedSubtotal += $lineSubtotal;
-
-                    $lineDetails[] = [
-                        'item_id' => $item->id,
-                        'quantity' => $qty,
-                        'unit_price' => $unitPrice,
-                        'discount' => $itemDiscount,
-                        'subtotal' => $lineSubtotal,
-                        'batch_number' => $itemData['batch_number'] ?? null,
-                    ];
-                }
-
-                $overallDiscount = (float) ($request->input('discount') ?? 0.00);
-                $tax = (float) ($request->input('tax') ?? 0.00);
-                $totalAmount = max(0, $calculatedSubtotal - $overallDiscount + $tax);
-
-                $hasPaymentsArray = $request->filled('payments') && is_array($request->input('payments')) && count($request->input('payments')) > 0;
-                $paymentType = strtoupper($request->input('payment_type', $hasPaymentsArray ? 'SPLIT' : 'CASH'));
-
-                $paidAmount = 0.00;
-                $paymentRecords = [];
-
-                if ($hasPaymentsArray) {
-                    foreach ($request->input('payments') as $p) {
-                        $pType = strtoupper($p['payment_type']);
-                        $pAmount = (float) $p['amount'];
-                        $pBankId = $p['bank_account_id'] ?? $request->input('bank_account_id') ?? null;
-                        $pRef = $p['reference_number'] ?? $request->input('reference_number') ?? null;
-                        $pDate = $p['payment_date'] ?? $request->input('sale_date') ?? now();
-                        $pNotes = $p['notes'] ?? null;
-                        $pSlip = $this->resolveSlipPath($request, $p) ?? $globalSlipPath;
-
-                        if ($pType !== 'CREDIT') {
-                            $paidAmount += $pAmount;
-                        }
-
-                        $isBank = in_array($pType, ['ONLINE', 'BANK_TRANSFER', 'TRANSFER']) || !empty($pBankId) || !empty($pSlip);
-
-                        $paymentRecords[] = [
-                            'payment_type' => $pType,
-                            'amount' => $pAmount,
-                            'bank_account_id' => $pBankId,
-                            'reference_number' => $pRef,
-                            'payment_date' => $pDate,
-                            'notes' => $pNotes,
-                            'slip_image' => $pSlip,
-                            'status' => $isBank ? 'PENDING' : 'CONFIRMED',
-                        ];
-                    }
-
-                    if ($request->filled('paid_amount')) {
-                        $paidAmount = (float) $request->input('paid_amount');
-                    }
-                } else {
-                    $paidAmount = (float) ($request->input('paid_amount') ?? ($paymentType === 'CREDIT' ? 0.00 : $totalAmount));
-                    if ($paidAmount > 0) {
-                        $isBank = in_array($paymentType, ['ONLINE', 'BANK_TRANSFER', 'TRANSFER']) || $request->filled('bank_account_id') || !empty($globalSlipPath);
-                        $paymentRecords[] = [
-                            'payment_type' => $paymentType,
-                            'amount' => $paidAmount,
-                            'bank_account_id' => $request->input('bank_account_id'),
-                            'reference_number' => $request->input('reference_number'),
-                            'payment_date' => $request->input('sale_date') ?? now(),
-                            'notes' => $request->input('notes'),
-                            'slip_image' => $globalSlipPath,
-                            'status' => $isBank ? 'PENDING' : 'CONFIRMED',
-                        ];
-                    }
-                }
-
-                $dueAmount = max(0, $totalAmount - $paidAmount);
-                $saleCode = 'SALE-' . date('Ymd') . '-' . str_pad(Sale::count() + 1, 5, '0', STR_PAD_LEFT);
-
-                $saleRecord = Sale::create([
-                    'sale_code' => $saleCode,
-                    'rep_id' => $rep->id,
-                    'user_id' => $rep->id,
-                    'shop_id' => $request->input('shop_id'),
-                    'branch_id' => $branchId,
-                    'dsr_trip_id' => $request->input('dsr_trip_id'),
-                    'sale_date' => $request->input('sale_date') ?? now(),
-                    'payment_type' => $paymentType,
-                    'status' => $request->input('status', 'COMPLETED'),
-                    'subtotal' => $calculatedSubtotal,
-                    'discount' => $overallDiscount,
-                    'tax' => $tax,
-                    'total_amount' => $totalAmount,
-                    'paid_amount' => $paidAmount,
-                    'due_amount' => $dueAmount,
-                    'notes' => $request->input('notes'),
-                ]);
-
-                foreach ($lineDetails as $line) {
-                    SaleItem::create([
-                        'sale_id' => $saleRecord->id,
-                        'item_id' => $line['item_id'],
-                        'quantity' => $line['quantity'],
-                        'unit_price' => $line['unit_price'],
-                        'discount' => $line['discount'],
-                        'subtotal' => $line['subtotal'],
-                        'batch_number' => $line['batch_number'],
-                    ]);
-                }
-
-                foreach ($paymentRecords as $pRecord) {
-                    SalePayment::create([
-                        'sale_id' => $saleRecord->id,
-                        'bank_account_id' => $pRecord['bank_account_id'] ?? null,
-                        'payment_type' => $pRecord['payment_type'],
-                        'amount' => $pRecord['amount'],
-                        'reference_number' => $pRecord['reference_number'],
-                        'payment_date' => $pRecord['payment_date'],
-                        'notes' => $pRecord['notes'],
-                        'slip_image' => $pRecord['slip_image'] ?? null,
-                        'status' => $pRecord['status'] ?? 'CONFIRMED',
-                    ]);
-
-                    if (!empty($pRecord['bank_account_id']) && $pRecord['amount'] > 0) {
-                        BankAccount::find($pRecord['bank_account_id'])?->increment('current_balance', $pRecord['amount']);
-                    }
-                }
-
-                // If credit sale and shop_id is set, increment shop credit balance
-                if ($request->filled('shop_id') && $dueAmount > 0) {
-                    $shop = Shop::find($request->input('shop_id'));
-                    if ($shop) {
-                        $shop->increment('current_credit_balance', $dueAmount);
-                    }
-                }
-
-                return $saleRecord->load(['shop', 'salesItems.item', 'payments.bankAccount', 'payments.verifiedBy']);
-            });
-
-            return $this->successResponse($sale, 'Mobile sale recorded successfully', 201);
-        } catch (Throwable $th) {
-            return $this->errorResponse('Failed to record mobile sale: ' . $th->getMessage(), 500);
-        }
+        abort_unless($request->user()->role === 'DSR_REP', 403);
+        return app(\App\Http\Controllers\SaleController::class)->store($request);
     }
 
     /** Show single mobile sale details. */
@@ -397,6 +155,8 @@ class MobileSaleController extends Controller
             }
 
             return $this->successResponse($sale, 'Mobile sale retrieved successfully');
+        } catch (\Illuminate\Validation\ValidationException | \Illuminate\Database\Eloquent\ModelNotFoundException | \Symfony\Component\HttpKernel\Exception\HttpException $th) {
+            throw $th;
         } catch (Throwable $th) {
             return $this->errorResponse('Failed to retrieve mobile sale', 500, $th->getMessage());
         }
@@ -406,13 +166,17 @@ class MobileSaleController extends Controller
     public function getShopCreditSales(Request $request, $shopId)
     {
         try {
-            $sales = Sale::with(['salesItems.item', 'payments'])
+            RepAccess::shop($request->user(), (int) $shopId);
+            $sales = Sale::with(['salesItems.item', 'payments', 'rep:id,name'])
                 ->where('shop_id', $shopId)
+                ->when($request->user()->role === 'DSR_REP', fn ($q) => $q->where('rep_id', $request->user()->id))
                 ->where('due_amount', '>', 0)
                 ->orderBy('id', 'desc')
                 ->get();
 
             return $this->successResponse($sales, 'Shop credit sales retrieved successfully');
+        } catch (\Illuminate\Validation\ValidationException | \Illuminate\Database\Eloquent\ModelNotFoundException | \Symfony\Component\HttpKernel\Exception\HttpException $th) {
+            throw $th;
         } catch (Throwable $th) {
             return $this->errorResponse('Failed to retrieve shop credit sales', 500, $th->getMessage());
         }
@@ -423,144 +187,96 @@ class MobileSaleController extends Controller
     {
         try {
             $user = $request->user();
-            $repId = $user ? $user->id : $request->query('rep_id');
+            $repId = $user->role === 'DSR_REP' ? $user->id : (int) $request->query('rep_id', $user->id);
+            $request->validate(['date' => 'nullable|date_format:Y-m-d', 'rep_id' => 'nullable|integer|exists:users,id']);
+            if ($user->isBranchAdmin() && $repId) {
+                BranchScope::ensureRep($user, (int) $repId);
+            }
             $date = $request->query('date', now()->format('Y-m-d'));
 
             // Check if settlement sheet is already submitted & stored in database for this date and rep
+            $savedSettlement = null;
             if ($repId) {
                 $savedSettlement = DailySettlement::with(['items', 'rep', 'dsrTrip', 'bankDeposits.bankAccount'])
                     ->where('rep_id', $repId)
                     ->whereDate('settlement_date', $date)
                     ->first();
-
-                if ($savedSettlement) {
-                    $itemsMatrix = $savedSettlement->items->map(function ($it) {
-                        return [
-                            'item_id' => $it->item_id,
-                            'name' => $it->item_name,
-                            'code' => $it->item_code,
-                            'sold_qty' => (int) $it->sold_quantity,
-                            'total_revenue' => (float) $it->total_revenue,
-                        ];
-                    })->toArray();
-
-                    return $this->successResponse([
-                        'id' => $savedSettlement->id,
-                        'settlement_code' => $savedSettlement->settlement_code,
-                        'date' => $savedSettlement->settlement_date->format('Y-m-d'),
-                        'status' => $savedSettlement->status,
-                        'submitted_at' => $savedSettlement->submitted_at ? $savedSettlement->submitted_at->toIso8601String() : null,
-                        'shops_visited_count' => (int) $savedSettlement->shops_visited_count,
-                        'total_sales_value' => (float) $savedSettlement->total_sales_value,
-                        'total_cash_collected' => (float) $savedSettlement->total_cash_collected,
-                        'total_cheques_collected' => (float) $savedSettlement->total_cheques_collected,
-                        'total_online_collected' => (float) $savedSettlement->total_online_collected,
-                        'total_credit_issued' => (float) $savedSettlement->total_credit_issued,
-                        'ending_shop_credit' => (float) $savedSettlement->ending_shop_credit,
-                        'items_matrix' => $itemsMatrix,
-                        'bank_deposits' => $savedSettlement->bankDeposits,
-                        'notes' => $savedSettlement->notes,
-                        'is_saved' => true,
-                    ], 'Stored daily settlement sheet retrieved successfully');
-                }
             }
 
-            // Otherwise, compute live calculation from today's sales transactions
-            $salesQuery = Sale::with(['salesItems.item', 'payments'])
-                ->whereDate('sale_date', $date);
-
-            if ($repId) {
-                $salesQuery->where('rep_id', $repId);
-            }
-
-            $sales = $salesQuery->get();
-
-            $totalSalesValue = (float) $sales->sum('total_amount');
-            $totalCreditIssued = (float) $sales->sum('due_amount');
-
-            // Payment breakdowns
-            $totalCashCollected = 0.00;
-            $totalChequesCollected = 0.00;
-            $totalOnlineCollected = 0.00;
-
-            foreach ($sales as $sale) {
-                if ($sale->payments && $sale->payments->count() > 0) {
-                    foreach ($sale->payments as $p) {
-                        $amt = (float) $p->amount;
-                        switch (strtoupper($p->payment_type)) {
-                            case 'CASH':
-                                $totalCashCollected += $amt;
-                                break;
-                            case 'CHEQUE':
-                                $totalChequesCollected += $amt;
-                                break;
-                            case 'ONLINE':
-                            case 'CARD':
-                            case 'BANK_TRANSFER':
-                            case 'TRANSFER':
-                                $totalOnlineCollected += $amt;
-                                break;
+            $dayDeposits = $repId
+                ? DsrBankDeposit::with('bankAccount')
+                    ->where('rep_id', $repId)
+                    ->where(function ($q) use ($date, $savedSettlement) {
+                        $q->whereDate('deposit_date', $date);
+                        if ($savedSettlement) {
+                            $q->orWhere('daily_settlement_id', $savedSettlement->id);
                         }
-                    }
-                } else {
-                    $paid = (float) $sale->paid_amount;
-                    switch (strtoupper($sale->payment_type)) {
-                        case 'CASH':
-                            $totalCashCollected += $paid;
-                            break;
-                        case 'CHEQUE':
-                            $totalChequesCollected += $paid;
-                            break;
-                        case 'ONLINE':
-                        case 'CARD':
-                        case 'BANK_TRANSFER':
-                        case 'TRANSFER':
-                            $totalOnlineCollected += $paid;
-                            break;
-                    }
-                }
+                    })
+                    ->orderBy('id', 'asc')
+                    ->get()
+                : collect();
+
+            $depositedToBank = round((float) $dayDeposits->where('status', '!=', 'REJECTED')->sum('amount'), 2);
+
+            if ($savedSettlement && (!$request->boolean('live') || $savedSettlement->status === 'APPROVED')) {
+                $itemsMatrix = $savedSettlement->items->map(function ($it) {
+                    return [
+                        'item_id' => $it->item_id,
+                        'name' => $it->item_name,
+                        'code' => $it->item_code,
+                        'sold_qty' => (int) $it->sold_quantity,
+                        'opening_day_quantity' => (int) $it->opening_day_quantity,
+                        'current_quantity' => (int) $it->current_quantity,
+                        'total_revenue' => (float) $it->total_revenue,
+                    ];
+                })->toArray();
+
+                $totalCashAvailable = round((float) $savedSettlement->total_cash_collected + (float) $savedSettlement->total_credit_collected, 2);
+                $remainingCashInHand = round(max(0.0, $totalCashAvailable - $depositedToBank), 2);
+
+                return $this->successResponse([
+                    'id' => $savedSettlement->id,
+                    'settlement_code' => $savedSettlement->settlement_code,
+                    'date' => $savedSettlement->settlement_date->format('Y-m-d'),
+                    'status' => $savedSettlement->status,
+                    'submitted_at' => $savedSettlement->submitted_at ? $savedSettlement->submitted_at->toIso8601String() : null,
+                    'shops_visited_count' => (int) $savedSettlement->shops_visited_count,
+                    'total_sales_value' => (float) $savedSettlement->total_sales_value,
+                    'total_cash_collected' => (float) $savedSettlement->total_cash_collected,
+                    'total_cheques_collected' => (float) $savedSettlement->total_cheques_collected,
+                    'total_online_collected' => (float) $savedSettlement->total_online_collected,
+                    'total_credit_issued' => (float) $savedSettlement->total_credit_issued,
+                    'ending_shop_credit' => (float) $savedSettlement->ending_shop_credit,
+                    'items_matrix' => $itemsMatrix,
+                    'opening_products' => ($openingProducts = app(\App\Services\SettlementSummary::class)
+                        ->openingProducts((int) $repId, $date)),
+                    'opening_inventory_value' => round(collect($openingProducts)->sum('opening_value'), 2),
+                    'day_started' => null,
+                    'day_start_status' => 'Not recorded',
+                    'bank_deposits' => $dayDeposits->values(),
+                    'total_cash_deposited_to_bank' => $depositedToBank,
+                    'remaining_cash_in_hand' => $remainingCashInHand,
+                    'notes' => $savedSettlement->notes,
+                    'cash_counted' => $savedSettlement->cash_counted,
+                    'total_credit_collected' => (float) $savedSettlement->total_credit_collected,
+                    'is_saved' => true,
+                ], 'Stored daily settlement sheet retrieved successfully');
             }
 
-            // Grouped items sales matrix
-            $itemsMatrix = [];
-            foreach ($sales as $sale) {
-                foreach ($sale->salesItems as $itemLine) {
-                    $itemId = $itemLine->item_id;
-                    $itemObj = $itemLine->item;
-                    $itemName = $itemObj ? ($itemObj->name ?? $itemObj->item_name) : "Item #{$itemId}";
-                    $itemCode = $itemObj ? ($itemObj->code ?? $itemObj->item_code) : "ITM-{$itemId}";
-
-                    if (!isset($itemsMatrix[$itemId])) {
-                        $itemsMatrix[$itemId] = [
-                            'item_id' => $itemId,
-                            'name' => $itemName,
-                            'code' => $itemCode,
-                            'sold_qty' => 0,
-                            'total_revenue' => 0.00,
-                        ];
-                    }
-
-                    $itemsMatrix[$itemId]['sold_qty'] += (int) $itemLine->quantity;
-                    $itemsMatrix[$itemId]['total_revenue'] += (float) $itemLine->subtotal;
-                }
+            $summary = app(\App\Services\SettlementSummary::class)->forRep((int) $repId, $date);
+            $totalCashAvailable = round((float) ($summary['total_cash_collected'] ?? 0) + (float) ($summary['total_credit_collected'] ?? 0), 2);
+            $summary['bank_deposits'] = $dayDeposits->values();
+            $summary['total_cash_deposited_to_bank'] = $depositedToBank;
+            $summary['remaining_cash_in_hand'] = round(max(0.0, $totalCashAvailable - $depositedToBank), 2);
+            if ($savedSettlement) {
+                $summary['status'] = $savedSettlement->status;
+                $summary['id'] = $savedSettlement->id;
+                $summary['submitted_at'] = $savedSettlement->submitted_at?->toIso8601String();
             }
 
-            $shopsVisitedCount = $sales->pluck('shop_id')->filter()->unique()->count();
-            $endingShopCredit = (float) Shop::sum('current_credit_balance');
-
-            return $this->successResponse([
-                'date' => $date,
-                'status' => 'DRAFT',
-                'shops_visited_count' => $shopsVisitedCount,
-                'total_sales_value' => $totalSalesValue,
-                'total_cash_collected' => $totalCashCollected,
-                'total_cheques_collected' => $totalChequesCollected,
-                'total_online_collected' => $totalOnlineCollected,
-                'total_credit_issued' => $totalCreditIssued,
-                'ending_shop_credit' => $endingShopCredit,
-                'items_matrix' => array_values($itemsMatrix),
-                'is_saved' => false,
-            ], 'Live daily settlement preview retrieved successfully');
+            return $this->successResponse($summary, 'Live daily settlement preview retrieved successfully');
+        } catch (\Illuminate\Validation\ValidationException | \Illuminate\Database\Eloquent\ModelNotFoundException | \Symfony\Component\HttpKernel\Exception\HttpException $th) {
+            throw $th;
         } catch (Throwable $th) {
             return $this->errorResponse('Failed to retrieve daily settlement sheet', 500, $th->getMessage());
         }
@@ -571,29 +287,46 @@ class MobileSaleController extends Controller
     {
         try {
             $user = $request->user();
-            $repId = $user ? $user->id : $request->input('rep_id');
+            $repId = $user->role === 'DSR_REP' ? $user->id : (int) $request->input('rep_id', $user->id);
+            $request->validate([
+                'rep_id' => 'nullable|integer|exists:users,id',
+                'manual_entry' => 'nullable|boolean',
+            ]);
+
+            $manualEntry = in_array($user->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN'], true) && $request->boolean('manual_entry');
+            if ($user->isBranchAdmin() && $repId) {
+                BranchScope::ensureRep($user, (int) $repId);
+            }
 
             if (!$repId) {
                 return $this->errorResponse('Rep ID is required to submit settlement sheet', 422);
             }
 
             $validator = Validator::make($request->all(), [
-                'date' => 'required|date',
-                'shops_visited_count' => 'nullable|integer',
-                'total_sales_value' => 'nullable|numeric',
-                'total_cash_collected' => 'nullable|numeric',
-                'total_cheques_collected' => 'nullable|numeric',
-                'total_online_collected' => 'nullable|numeric',
-                'total_credit_issued' => 'nullable|numeric',
-                'ending_shop_credit' => 'nullable|numeric',
+                'date' => 'required|date_format:Y-m-d',
+                'cash_counted' => 'nullable|numeric|min:0|decimal:0,2',
+                'shops_visited_count' => 'nullable|integer|min:0',
+                'total_sales_value' => 'nullable|numeric|min:0',
+                'total_cash_collected' => 'nullable|numeric|min:0',
+                'total_cheques_collected' => 'nullable|numeric|min:0',
+                'total_online_collected' => 'nullable|numeric|min:0',
+                'total_credit_issued' => 'nullable|numeric|min:0',
+                'ending_shop_credit' => 'nullable|numeric|min:0',
                 'dsr_trip_id' => 'nullable|integer',
                 'notes' => 'nullable|string',
-                'items' => 'nullable|array',
+                'manual_entry' => 'nullable|boolean',
+                'items' => $manualEntry ? 'required|array|min:1' : 'nullable|array',
+                'items.*.item_id' => 'required|integer|exists:items,id',
+                'items.*.sold_qty' => ($manualEntry ? 'required' : 'nullable') . '|integer|min:0',
+                'items.*.sold_quantity' => 'nullable|integer|min:0',
+                'items.*.total_revenue' => ($manualEntry ? 'required' : 'nullable') . '|numeric|min:0',
                 'bank_deposits' => 'nullable|array',
                 'bank_deposits.*.bank_account_id' => 'required_with:bank_deposits|integer|exists:bank_accounts,id',
                 'bank_deposits.*.amount' => 'required_with:bank_deposits|numeric|min:0.01',
                 'bank_deposits.*.slip_reference' => 'nullable|string',
                 'bank_deposits.*.notes' => 'nullable|string',
+                'bank_deposits.*.deposit_slip_image' => 'nullable|string|max:2048',
+                'bank_deposits.*.slip_image' => 'nullable|string|max:2048',
             ]);
 
             if ($validator->fails()) {
@@ -602,15 +335,29 @@ class MobileSaleController extends Controller
 
             $date = $request->input('date', now()->format('Y-m-d'));
 
-            $settlement = DB::transaction(function () use ($request, $repId, $date) {
+            $settlement = DB::transaction(function () use ($request, $repId, $date, $manualEntry) {
+                $rep = \App\Models\User::whereKey($repId)->lockForUpdate()->firstOrFail();
+                if ($rep->role !== 'DSR_REP') {
+                    throw \Illuminate\Validation\ValidationException::withMessages(['rep_id' => 'Select a sales representative.']);
+                }
+                // Both mobile and web/manual submissions must use the same
+                // server-side snapshot. The browser only records POS sales;
+                // it must not be able to submit stale or fabricated totals.
+                $snapshot = app(\App\Services\SettlementSummary::class)->forRep((int) $repId, $date);
+                $snapshot['items'] = $snapshot['items_matrix'];
+                unset($snapshot['status']);
+                $request->merge($snapshot);
                 $settlementRecord = DailySettlement::where('rep_id', $repId)
                     ->whereDate('settlement_date', $date)
                     ->first();
 
                 $settlementCode = $settlementRecord
                     ? $settlementRecord->settlement_code
-                    : ('SETTLE-' . date('Ymd') . '-' . str_pad(DailySettlement::count() + 1, 5, '0', STR_PAD_LEFT));
+                    : ('SETTLE-' . now()->format('Ymd') . '-' . strtoupper(bin2hex(random_bytes(8))));
 
+                if ($settlementRecord && $settlementRecord->status === 'APPROVED') {
+                    throw \Illuminate\Validation\ValidationException::withMessages(['status' => 'Approved settlements cannot be edited.']);
+                }
                 if ($settlementRecord) {
                     $settlementRecord->update([
                         'shops_visited_count' => $request->input('shops_visited_count', 0),
@@ -622,7 +369,12 @@ class MobileSaleController extends Controller
                         'ending_shop_credit' => $request->input('ending_shop_credit', 0),
                         'dsr_trip_id' => $request->input('dsr_trip_id'),
                         'notes' => $request->input('notes'),
+                        'cash_counted' => $request->input('cash_counted'),
+                        'total_credit_collected' => $request->input('total_credit_collected', 0),
                         'status' => 'SUBMITTED',
+                        'audited_by' => null,
+                        'audited_at' => null,
+                        'entry_source' => $manualEntry ? 'MANUAL' : 'MOBILE',
                         'submitted_at' => now(),
                     ]);
                 } else {
@@ -639,7 +391,12 @@ class MobileSaleController extends Controller
                         'total_credit_issued' => $request->input('total_credit_issued', 0),
                         'ending_shop_credit' => $request->input('ending_shop_credit', 0),
                         'status' => 'SUBMITTED',
+                        'audited_by' => null,
+                        'audited_at' => null,
+                        'entry_source' => $manualEntry ? 'MANUAL' : 'MOBILE',
                         'notes' => $request->input('notes'),
+                        'cash_counted' => $request->input('cash_counted'),
+                        'total_credit_collected' => $request->input('total_credit_collected', 0),
                         'submitted_at' => now(),
                     ]);
                 }
@@ -647,7 +404,23 @@ class MobileSaleController extends Controller
                 // Sync items
                 DailySettlementItem::where('daily_settlement_id', $settlementRecord->id)->delete();
 
-                $itemsInput = $request->input('items', []);
+                $openingByItem = collect($snapshot['opening_products'] ?? [])->keyBy('item_id');
+                $itemsInput = collect($request->input('items', []))
+                    ->keyBy('item_id');
+                foreach ($openingByItem as $itemId => $opening) {
+                    $item = $itemsInput->get($itemId, []);
+                    $itemsInput->put($itemId, array_merge([
+                        'item_id' => $itemId,
+                        'name' => $opening['item_name'] ?? 'Item',
+                        'code' => $opening['item_code'] ?? null,
+                        'sold_qty' => 0,
+                        'total_revenue' => 0,
+                    ], $item, [
+                        'opening_day_quantity' => (int) ($opening['opening_quantity'] ?? 0),
+                        'current_quantity' => (int) ($opening['current_quantity'] ?? 0),
+                    ]));
+                }
+                $itemsInput = $itemsInput->values()->all();
                 foreach ($itemsInput as $it) {
                     DailySettlementItem::create([
                         'daily_settlement_id' => $settlementRecord->id,
@@ -655,44 +428,323 @@ class MobileSaleController extends Controller
                         'item_name' => $it['name'] ?? ($it['item_name'] ?? 'Item'),
                         'item_code' => $it['code'] ?? ($it['item_code'] ?? null),
                         'sold_quantity' => $it['sold_qty'] ?? ($it['sold_quantity'] ?? 0),
+                        'opening_day_quantity' => $it['opening_day_quantity'] ?? 0,
+                        'current_quantity' => $it['current_quantity'] ?? 0,
                         'total_revenue' => $it['total_revenue'] ?? 0,
                     ]);
                 }
 
-                // Sync bank deposits if provided
-                if ($request->filled('bank_deposits') && is_array($request->input('bank_deposits'))) {
-                    foreach ($request->input('bank_deposits') as $bd) {
-                        DsrBankDeposit::create([
-                            'bank_account_id'     => $bd['bank_account_id'],
-                            'rep_id'              => $repId,
-                            'daily_settlement_id' => $settlementRecord->id,
-                            'dsr_trip_id'         => $request->input('dsr_trip_id'),
-                            'deposit_date'        => $date,
-                            'amount'              => (float) $bd['amount'],
-                            'slip_reference'      => $bd['slip_reference'] ?? null,
-                            'deposit_slip_image'  => $bd['deposit_slip_image'] ?? $bd['slip_image'] ?? null,
-                            'status'              => 'CONFIRMED',
-                            'notes'               => $bd['notes'] ?? null,
-                        ]);
-
-                        BankAccount::find($bd['bank_account_id'])?->increment('current_balance', (float) $bd['amount']);
+                // Treat supplied deposits as a snapshot; a retry must not credit the bank again.
+                $repBranchId = $rep->dsrProfile?->branch_id ?? $rep->branch_id;
+                if ($request->has('bank_deposits') && is_array($request->input('bank_deposits'))) {
+                    $normalize = fn ($bd) => [
+                        'bank_account_id' => (int) $bd['bank_account_id'],
+                        'amount' => number_format((float) $bd['amount'], 2, '.', ''),
+                        'slip_reference' => $bd['slip_reference'] ?? null,
+                        'deposit_slip_image' => $bd['deposit_slip_image'] ?? $bd['slip_image'] ?? null,
+                        'notes' => $bd['notes'] ?? null,
+                    ];
+                    $old = $settlementRecord->bankDeposits()->orderBy('id')->lockForUpdate()->get();
+                    $incoming = array_map($normalize, $request->input('bank_deposits'));
+                    $previous = $old->map(fn ($bd) => $normalize($bd->toArray()))->all();
+                    if ($incoming !== $previous) {
+                        if ($old->contains(fn ($deposit) => in_array($deposit->status, ['VERIFIED', 'REJECTED']))) {
+                            throw \Illuminate\Validation\ValidationException::withMessages(['bank_deposits' => 'Reviewed deposits cannot be replaced.']);
+                        }
+                        // Stable bank-lock order prevents conflicting settlement edits from deadlocking.
+                        $lockedAccounts = BankAccount::whereIn('id', array_unique(array_merge(array_column($previous, 'bank_account_id'), array_column($incoming, 'bank_account_id'))))
+                            ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+                        foreach ($old as $bd) {
+                            BankAccount::whereKey($bd->bank_account_id)->decrement('current_balance', (float) $bd->amount);
+                        }
+                        $settlementRecord->bankDeposits()->delete();
+                        foreach ($incoming as $bd) {
+                            $targetAccount = $lockedAccounts->get($bd['bank_account_id']);
+                            DsrBankDeposit::create($bd + [
+                                'rep_id' => $repId,
+                                'branch_id' => $repBranchId ?: $targetAccount?->branch_id,
+                                'daily_settlement_id' => $settlementRecord->id,
+                                'dsr_trip_id' => $request->input('dsr_trip_id'),
+                                'deposit_date' => $date,
+                                'status' => 'CONFIRMED',
+                            ]);
+                            BankAccount::whereKey($bd['bank_account_id'])->increment('current_balance', (float) $bd['amount']);
+                        }
                     }
+                } else {
+                    // Attach any standalone cash-to-bank deposits made by the rep earlier today
+                    // without crediting the bank account again (balance was credited on deposit).
+                    $attachData = ['daily_settlement_id' => $settlementRecord->id];
+                    if ($request->filled('dsr_trip_id')) {
+                        $attachData['dsr_trip_id'] = (int) $request->input('dsr_trip_id');
+                    }
+                    DsrBankDeposit::where('rep_id', $repId)
+                        ->whereDate('deposit_date', $date)
+                        ->whereNull('daily_settlement_id')
+                        ->update($attachData);
                 }
 
-                return $settlementRecord->load(['items', 'rep', 'dsrTrip', 'bankDeposits.bankAccount']);
+                return $settlementRecord->load(['items', 'rep', 'dsrTrip', 'bankDeposits.bankAccount', 'auditor:id,name,role']);
             });
 
             return $this->successResponse($settlement, 'Daily settlement sheet submitted and saved to database successfully', 201);
+        } catch (\Illuminate\Validation\ValidationException | \Illuminate\Database\Eloquent\ModelNotFoundException | \Symfony\Component\HttpKernel\Exception\HttpException $th) {
+            throw $th;
         } catch (Throwable $th) {
             return $this->errorResponse('Failed to store daily settlement sheet: ' . $th->getMessage(), 500);
         }
     }
 
+    /**
+     * Transfer collected cash in hand to a branch bank account (before or with daily settlement).
+     */
+    public function storeCashDeposit(Request $request)
+    {
+        abort_unless($request->user()->role === 'DSR_REP', 403);
+
+        $validated = $request->validate([
+            'request_key' => 'nullable|uuid',
+            'bank_account_id' => 'required|integer|exists:bank_accounts,id',
+            'amount' => 'required|numeric|min:0.01|decimal:0,2',
+            'date' => 'nullable|date_format:Y-m-d',
+            'deposit_date' => 'nullable|date_format:Y-m-d',
+            'slip_reference' => 'nullable|string|max:255',
+            'deposit_slip_image' => 'nullable',
+            'slip_image' => 'nullable',
+            'bank_slip' => 'nullable',
+            'notes' => 'nullable|string|max:2000',
+        ]);
+
+        $slipPath = null;
+        $file = $request->file('deposit_slip_image')
+            ?? $request->file('bank_slip')
+            ?? $request->file('slip_image');
+        if ($file && $file->isValid()) {
+            $slipPath = $file->store('bank_slips', 'public');
+        } else {
+            $slipInput = $request->input('deposit_slip_image')
+                ?? $request->input('bank_slip')
+                ?? $request->input('slip_image');
+            if (is_string($slipInput) && trim($slipInput) !== '') {
+                $slipPath = trim($slipInput);
+            }
+        }
+
+        $rep = $request->user();
+        $date = $validated['date'] ?? $validated['deposit_date'] ?? now()->format('Y-m-d');
+        $amount = round((float) $validated['amount'], 2);
+
+        $result = DB::transaction(function () use ($rep, $validated, $date, $amount, $slipPath) {
+            $lockedRep = User::with('dsrProfile')->whereKey($rep->id)->lockForUpdate()->firstOrFail();
+            $account = BankAccount::whereKey($validated['bank_account_id'])->lockForUpdate()->firstOrFail();
+
+            if (!empty($validated['request_key'])) {
+                $existing = DsrBankDeposit::with('bankAccount')
+                    ->where('request_key', $validated['request_key'])
+                    ->first();
+                if ($existing) {
+                    if ((int) $existing->rep_id !== (int) $lockedRep->id
+                        || (int) $existing->bank_account_id !== (int) $account->id
+                        || (int) round((float) $existing->amount * 100) !== (int) round($amount * 100)) {
+                        throw \Illuminate\Validation\ValidationException::withMessages([
+                            'request_key' => 'This request key belongs to a different cash deposit.',
+                        ]);
+                    }
+                    $summary = app(\App\Services\SettlementSummary::class)->forRep((int) $lockedRep->id, $date);
+                    $totalCash = round((float) ($summary['total_cash_collected'] ?? 0) + (float) ($summary['total_credit_collected'] ?? 0), 2);
+                    $deposited = round((float) DsrBankDeposit::where('rep_id', $lockedRep->id)
+                        ->whereDate('deposit_date', $date)
+                        ->where('status', '!=', 'REJECTED')
+                        ->sum('amount'), 2);
+                    return [
+                        'deposit' => $existing,
+                        'updated_balance' => (float) $account->current_balance,
+                        'total_cash_deposited_to_bank' => $deposited,
+                        'remaining_cash_in_hand' => round(max(0.0, $totalCash - $deposited), 2),
+                    ];
+                }
+            }
+
+            if (!$account->is_active) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'bank_account_id' => 'Please select an active bank account.',
+                ]);
+            }
+
+            $repBranchId = $lockedRep->dsrProfile?->branch_id ?? $lockedRep->branch_id;
+            if ($repBranchId !== null && $account->branch_id !== null && (int) $account->branch_id !== (int) $repBranchId) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'bank_account_id' => 'You can only deposit cash into your assigned branch bank account.',
+                ]);
+            }
+
+            $existingSettlement = DailySettlement::where('rep_id', $lockedRep->id)
+                ->whereDate('settlement_date', $date)
+                ->lockForUpdate()
+                ->first();
+
+            if ($existingSettlement && $existingSettlement->status === 'APPROVED') {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'status' => 'Cannot record a cash deposit after the daily settlement has been approved.',
+                ]);
+            }
+
+            $summary = app(\App\Services\SettlementSummary::class)->forRep((int) $lockedRep->id, $date);
+            $totalCashAvailable = round((float) ($summary['total_cash_collected'] ?? 0) + (float) ($summary['total_credit_collected'] ?? 0), 2);
+            $alreadyDeposited = round((float) DsrBankDeposit::where('rep_id', $lockedRep->id)
+                ->whereDate('deposit_date', $date)
+                ->where('status', '!=', 'REJECTED')
+                ->lockForUpdate()
+                ->sum('amount'), 2);
+            $remainingCash = round(max(0.0, $totalCashAvailable - $alreadyDeposited), 2);
+
+            if ((int) round($amount * 100) > (int) round($remainingCash * 100)) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'amount' => 'Deposit amount exceeds available cash in hand (LKR ' . number_format($remainingCash, 2) . ').',
+                ]);
+            }
+
+            $deposit = DsrBankDeposit::create([
+                'request_key' => $validated['request_key'] ?? null,
+                'bank_account_id' => $account->id,
+                'branch_id' => $repBranchId ?: $account->branch_id,
+                'rep_id' => $lockedRep->id,
+                'daily_settlement_id' => $existingSettlement?->id,
+                'deposit_date' => $date,
+                'amount' => $amount,
+                'slip_reference' => $validated['slip_reference'] ?? null,
+                'deposit_slip_image' => $slipPath,
+                'status' => 'CONFIRMED',
+                'notes' => $validated['notes'] ?? null,
+            ]);
+
+            $account->increment('current_balance', $amount);
+
+            $newDeposited = round($alreadyDeposited + $amount, 2);
+
+            return [
+                'deposit' => $deposit->load('bankAccount'),
+                'updated_balance' => (float) $account->fresh()->current_balance,
+                'total_cash_deposited_to_bank' => $newDeposited,
+                'remaining_cash_in_hand' => round(max(0.0, $totalCashAvailable - $newDeposited), 2),
+            ];
+        }, 3);
+
+        return $this->successResponse($result, 'Cash in hand transferred to bank successfully', 201);
+    }
+
+    /**
+     * Remove an unreviewed rep cash-to-bank deposit before settlement approval.
+     */
+    public function destroyCashDeposit(Request $request, int $id)
+    {
+        abort_unless($request->user()->role === 'DSR_REP', 403);
+
+        $rep = $request->user();
+
+        $result = DB::transaction(function () use ($rep, $id) {
+            User::whereKey($rep->id)->lockForUpdate()->firstOrFail();
+
+            $deposit = DsrBankDeposit::whereKey($id)
+                ->where('rep_id', $rep->id)
+                ->lockForUpdate()
+                ->first();
+
+            if (!$deposit) {
+                abort(404, 'Cash deposit record not found.');
+            }
+
+            if (in_array($deposit->status, ['VERIFIED', 'REJECTED'], true)) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'status' => 'Reviewed deposits cannot be removed.',
+                ]);
+            }
+
+            $depositDate = $deposit->deposit_date?->format('Y-m-d') ?? now()->format('Y-m-d');
+            $settlement = $deposit->daily_settlement_id
+                ? DailySettlement::whereKey($deposit->daily_settlement_id)->lockForUpdate()->first()
+                : DailySettlement::where('rep_id', $rep->id)->whereDate('settlement_date', $depositDate)->lockForUpdate()->first();
+
+            if ($settlement && $settlement->status === 'APPROVED') {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'status' => 'Deposits linked to an approved settlement cannot be removed.',
+                ]);
+            }
+
+            $account = BankAccount::whereKey($deposit->bank_account_id)->lockForUpdate()->firstOrFail();
+            $account->decrement('current_balance', (float) $deposit->amount);
+            $deposit->delete();
+
+            $summary = app(\App\Services\SettlementSummary::class)->forRep((int) $rep->id, $depositDate);
+            $totalCash = round((float) ($summary['total_cash_collected'] ?? 0) + (float) ($summary['total_credit_collected'] ?? 0), 2);
+            $deposited = round((float) DsrBankDeposit::where('rep_id', $rep->id)
+                ->whereDate('deposit_date', $depositDate)
+                ->where('status', '!=', 'REJECTED')
+                ->sum('amount'), 2);
+
+            return [
+                'updated_balance' => (float) $account->fresh()->current_balance,
+                'total_cash_deposited_to_bank' => $deposited,
+                'remaining_cash_in_hand' => round(max(0.0, $totalCash - $deposited), 2),
+            ];
+        }, 3);
+
+        return $this->successResponse($result, 'Cash deposit removed and cash in hand restored');
+    }
+
+    /** List stored settlement sheets belonging to the authenticated rep. */
+    public function getDailySettlementHistory(Request $request)
+    {
+        $filters = $request->validate([
+            'date' => 'nullable|date_format:Y-m-d',
+            'start_date' => 'nullable|date_format:Y-m-d',
+            'end_date' => 'nullable|date_format:Y-m-d',
+            'status' => 'nullable|string|in:SUBMITTED,APPROVED,REJECTED,PENDING',
+        ]);
+
+        $query = DailySettlement::with(['items.item', 'dsrTrip', 'bankDeposits.bankAccount', 'auditor:id,name,role'])
+            ->where('rep_id', $request->user()->id);
+
+        if (!empty($filters['date'])) {
+            $query->whereDate('settlement_date', $filters['date']);
+        }
+        if (!empty($filters['start_date'])) {
+            $query->whereDate('settlement_date', '>=', $filters['start_date']);
+        }
+        if (!empty($filters['end_date'])) {
+            $query->whereDate('settlement_date', '<=', $filters['end_date']);
+        }
+        if (!empty($filters['status'])) {
+            $query->where('status', $filters['status']);
+        }
+
+        $settlements = $query->orderBy('settlement_date', 'desc')->orderBy('id', 'desc')->get()
+            ->map(function (DailySettlement $settlement) {
+                // Field names consumed by the mobile settlement history screen.
+                $settlement->setAttribute('date', $settlement->settlement_date->format('Y-m-d'));
+                $settlement->setAttribute('cash_collected', (float) $settlement->total_cash_collected);
+                $settlement->setAttribute('cheque_collected', (float) $settlement->total_cheques_collected);
+                $settlement->setAttribute('online_collected', (float) $settlement->total_online_collected);
+                $settlement->setAttribute('credit_issued', (float) $settlement->total_credit_issued);
+                $deposited = round((float) $settlement->bankDeposits->where('status', '!=', 'REJECTED')->sum('amount'), 2);
+                $totalCash = round((float) $settlement->total_cash_collected + (float) $settlement->total_credit_collected, 2);
+                $settlement->setAttribute('total_cash_deposited_to_bank', $deposited);
+                $settlement->setAttribute('remaining_cash_in_hand', round(max(0.0, $totalCash - $deposited), 2));
+
+                return $settlement;
+            });
+
+        return $this->successResponse($settlements, 'Daily settlement history retrieved successfully');
+    }
+
     /** List all daily settlement sheets for admin/supervisor audit. */
     public function getAllDailySettlements(Request $request)
     {
+        abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN']), 403);
         try {
-            $query = DailySettlement::with(['items.item', 'rep', 'dsrTrip', 'bankDeposits.bankAccount']);
+            $scopedBranchIds = BranchScope::branchIds($request->user());
+            $query = DailySettlement::with(['items.item', 'rep.dsrProfile', 'dsrTrip.route', 'bankDeposits.bankAccount', 'auditor:id,name,role'])
+                ->when($scopedBranchIds !== null, fn ($q) => $q->whereHas('rep.dsrProfile', fn ($pq) => $pq->whereIn('branch_id', $scopedBranchIds)));
 
             if ($request->has('rep_id')) {
                 $query->where('rep_id', $request->query('rep_id'));
@@ -708,7 +760,22 @@ class MobileSaleController extends Controller
 
             $settlements = $query->orderBy('settlement_date', 'desc')->orderBy('id', 'desc')->get();
 
+            foreach ($settlements as $settlement) {
+                $openingProducts = app(\App\Services\SettlementSummary::class)
+                    ->openingProducts((int) $settlement->rep_id, $settlement->settlement_date->format('Y-m-d'));
+                $settlement->setAttribute('opening_products', $openingProducts);
+                $settlement->setAttribute('opening_inventory_value', round(collect($openingProducts)->sum('opening_value'), 2));
+                $settlement->setAttribute('day_started', null);
+                $settlement->setAttribute('day_start_status', 'Not recorded');
+                $settlement->setAttribute('sale_payments', SalePayment::with('bankAccount')
+                    ->whereDate('payment_date', $settlement->settlement_date->format('Y-m-d'))
+                    ->whereHas('sale', fn ($q) => $q->where('rep_id', $settlement->rep_id)->where('status', 'COMPLETED'))
+                    ->where(function ($q) { $q->whereNotNull('bank_account_id')->orWhereNotNull('slip_image')->orWhereIn('payment_type', ['ONLINE', 'BANK_TRANSFER', 'TRANSFER']); })
+                    ->get());
+            }
             return $this->successResponse($settlements, 'Daily settlements list retrieved successfully');
+        } catch (\Illuminate\Validation\ValidationException | \Illuminate\Database\Eloquent\ModelNotFoundException | \Symfony\Component\HttpKernel\Exception\HttpException $th) {
+            throw $th;
         } catch (Throwable $th) {
             return $this->errorResponse('Failed to retrieve daily settlements: ' . $th->getMessage(), 500);
         }
@@ -717,12 +784,14 @@ class MobileSaleController extends Controller
     /** Update daily settlement approval status. */
     public function updateDailySettlementStatus(Request $request, $id)
     {
+        abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN']), 403);
         try {
-            $settlement = DailySettlement::with(['items.item', 'rep', 'dsrTrip', 'bankDeposits.bankAccount'])->find($id);
+            $settlement = DailySettlement::with(['items.item', 'rep.dsrProfile', 'dsrTrip', 'bankDeposits.bankAccount', 'auditor:id,name,role'])->find($id);
 
             if (!$settlement) {
                 return $this->errorResponse('Daily settlement record not found', 404);
             }
+            BranchScope::ensureBranch($request->user(), $settlement->rep?->dsrProfile?->branch_id);
 
             $validator = Validator::make($request->all(), [
                 'status' => 'required|string|in:SUBMITTED,APPROVED,REJECTED,PENDING',
@@ -733,13 +802,94 @@ class MobileSaleController extends Controller
                 return $this->errorResponse('Validation failed', 422, $validator->errors()->first());
             }
 
-            $settlement->status = strtoupper($request->input('status'));
-            if ($request->filled('notes')) {
-                $settlement->notes = $request->input('notes');
+            [$settlement, $deliveryIds] = DB::transaction(function () use ($request, $settlement) {
+                User::whereKey($settlement->rep_id)->lockForUpdate()->first();
+                $settlement->refresh()->load('auditor:id,name,role');
+                $previousStatus = $settlement->status;
+                $nextStatus = $request->input('status');
+                $actor = $request->user();
+                $deliveryIds = [];
+                $isAgentSignOffOnBranchApproved =
+                    $previousStatus === 'APPROVED'
+                    && $nextStatus === 'APPROVED'
+                    && $actor->isGlobalAdmin()
+                    && $settlement->auditor?->role === 'BRANCH_ADMIN';
+
+                if (in_array($nextStatus, ['APPROVED', 'REJECTED'], true)) {
+                    if ($previousStatus !== $nextStatus || !$settlement->audited_by || $isAgentSignOffOnBranchApproved) {
+                        $settlement->audited_by = $actor->id;
+                        $settlement->audited_at = now();
+                    }
+                } elseif ($previousStatus !== $nextStatus) {
+                    $settlement->audited_by = null;
+                    $settlement->audited_at = null;
+                }
+                $settlement->status = $nextStatus;
+                if ($request->filled('notes')) {
+                    $settlement->notes = $request->input('notes');
+                }
+                $settlement->save();
+
+                // Notify only when the status actually changes. The inbox
+                // record is always saved; an FCM delivery is queued when the
+                // DSR has a registered device token.
+                if ($previousStatus !== $nextStatus) {
+                    $rep = User::findOrFail($settlement->rep_id);
+                    $date = $settlement->settlement_date->format('Y-m-d');
+                    $title = match ($nextStatus) {
+                        'APPROVED' => 'Daily settlement approved',
+                        'REJECTED' => 'Daily settlement needs revision',
+                        'SUBMITTED' => 'Daily settlement submitted',
+                        default => 'Daily settlement status updated',
+                    };
+                    $body = match ($nextStatus) {
+                        'APPROVED' => "Your DSR settlement for {$date} has been approved.",
+                        'REJECTED' => "Your DSR settlement for {$date} was rejected and needs revision.",
+                        'SUBMITTED' => "Your DSR settlement for {$date} has been submitted for audit.",
+                        default => "Your DSR settlement for {$date} is now {$nextStatus}.",
+                    };
+                    if ($nextStatus === 'REJECTED' && $settlement->notes) {
+                        $body .= ' Note: ' . $settlement->notes;
+                    }
+
+                    $token = is_string($rep->fcm_token) ? trim($rep->fcm_token) : '';
+                    $broadcast = NotificationBroadcast::create([
+                        'created_by' => $request->user()->id,
+                        'title' => $title,
+                        'body' => $body,
+                        'status' => $token === '' ? 'completed' : 'queued',
+                        'total_reps' => 1,
+                        'skipped_reps' => $token === '' ? 1 : 0,
+                        'targeted_devices' => $token === '' ? 0 : 1,
+                    ]);
+                    RepNotification::create([
+                        'broadcast_id' => $broadcast->id,
+                        'user_id' => $rep->id,
+                    ]);
+
+                    if ($token !== '') {
+                        $deliveryIds[] = NotificationDelivery::create([
+                            'broadcast_id' => $broadcast->id,
+                            'device_token' => $token,
+                        ])->id;
+                    }
+                }
+
+                return [$settlement, $deliveryIds];
+            });
+
+            foreach ($deliveryIds as $deliveryId) {
+                // Approval is an interactive audit action. Send this push
+                // before returning the response so it does not depend on a
+                // separately running database queue worker.
+                SendRepBroadcastNotification::dispatchSync($deliveryId);
             }
-            $settlement->save();
+
+            $settlement->load('auditor:id,name,role');
 
             return $this->successResponse($settlement, 'Daily settlement status updated successfully');
+        } catch (\Illuminate\Validation\ValidationException | \Illuminate\Database\Eloquent\ModelNotFoundException | \Symfony\Component\HttpKernel\Exception\HttpException $th) {
+            throw $th;
         } catch (Throwable $th) {
             return $this->errorResponse('Failed to update settlement status: ' . $th->getMessage(), 500);
         }

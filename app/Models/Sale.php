@@ -13,6 +13,7 @@ class Sale extends Model
 
     protected $fillable = [
         'sale_code',
+        'request_key',
         'rep_id',
         'user_id',
         'shop_id',
@@ -27,11 +28,17 @@ class Sale extends Model
         'total_amount',
         'paid_amount',
         'due_amount',
+        'payment_due_date',
         'notes',
+    ];
+
+    protected $hidden = [
+        'request_key',
     ];
 
     protected $casts = [
         'sale_date' => 'datetime',
+        'payment_due_date' => 'date:Y-m-d',
         'subtotal' => 'decimal:2',
         'discount' => 'decimal:2',
         'tax' => 'decimal:2',

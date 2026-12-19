@@ -4,6 +4,8 @@ use App\Http\Controllers\AuthController;
 use App\Http\Controllers\NotificationBroadcastController;
 use App\Http\Controllers\v1\MobileNotificationController;
 use App\Http\Controllers\BankAccountController;
+use App\Http\Controllers\ExpenseController;
+use App\Http\Controllers\BranchAdminController;
 use App\Http\Controllers\BranchController;
 use App\Http\Controllers\CategoryController;
 use App\Http\Controllers\HealthController;
@@ -11,10 +13,12 @@ use App\Http\Controllers\ItemController;
 use App\Http\Controllers\RepController;
 use App\Http\Controllers\RouteController;
 use App\Http\Controllers\ShopController;
+use App\Http\Controllers\ShopCreditLimitRequestController;
 use App\Http\Controllers\ShopGpsLocationController;
 use App\Http\Controllers\DsrTripController;
 use App\Http\Controllers\TargetController;
 use App\Http\Controllers\PayrollController;
+use App\Http\Controllers\RepAdvanceController;
 use App\Http\Controllers\StockController;
 use App\Http\Controllers\RepStockController;
 use App\Http\Controllers\StockMovementController;
@@ -46,11 +50,12 @@ Route::get('/login', function() { return response()->json(['success' => false, '
 Route::post('/v1/mobile/rep/login', [MobileRepAuthController::class, 'login']);
 Route::post('/v1/rep/login', [MobileRepAuthController::class, 'login']);
 Route::get('/v1/mobile/rep/health', [MobileRepAuthController::class, 'checkHealth']);
-Route::get('/v1/mobile/bank-accounts/active', [BankAccountController::class, 'getActiveAccounts']);
 Route::get('/v1/bank-accounts/active', [BankAccountController::class, 'getActiveAccounts']);
 
 // Authenticated Routes
-Route::middleware('auth:sanctum')->group(function () {
+Route::middleware(['auth:sanctum', \App\Http\Middleware\ActiveApiUser::class])->group(function () {
+    Route::get('/v1/mobile/bank-accounts/active', [BankAccountController::class, 'getActiveAccounts']);
+    Route::post('/logout', [AuthController::class, 'logout']);
     Route::get('/notification-broadcasts', [NotificationBroadcastController::class, 'index']);
     Route::post('/notification-broadcasts', [NotificationBroadcastController::class, 'store'])->middleware('throttle:6,1');
     Route::get('/v1/mobile/notifications', [MobileNotificationController::class, 'index']);
@@ -92,15 +97,29 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/v1/mobile/shops', [MobileShopController::class, 'index']);
     Route::post('/v1/mobile/shops', [MobileShopController::class, 'store']);
     Route::get('/v1/mobile/shops/{id}', [MobileShopController::class, 'show']);
+    Route::match(['put', 'patch'], '/v1/mobile/shops/{id}', [MobileShopController::class, 'update']);
     Route::delete('/v1/mobile/shops/{id}', [MobileShopController::class, 'destroy']);
 
     Route::get('/v1/shops', [MobileShopController::class, 'index']);
     Route::post('/v1/shops', [MobileShopController::class, 'store']);
     Route::get('/v1/shops/{id}', [MobileShopController::class, 'show']);
+    Route::match(['put', 'patch'], '/v1/shops/{id}', [MobileShopController::class, 'update']);
     Route::delete('/v1/shops/{id}', [MobileShopController::class, 'destroy']);
 
     Route::apiResource('shops', ShopController::class);
     Route::post('/shops/{id}/settle-credit', [ShopController::class, 'settleCredit']);
+
+    // Shop Credit Limit Change Request & Admin Approval Routes
+    Route::get('/credit-limit-requests', [ShopCreditLimitRequestController::class, 'index']);
+    Route::get('/v1/credit-limit-requests', [ShopCreditLimitRequestController::class, 'index']);
+    Route::get('/v1/mobile/credit-limit-requests', [ShopCreditLimitRequestController::class, 'index']);
+    Route::post('/shops/{id}/credit-limit-requests', [ShopCreditLimitRequestController::class, 'store']);
+    Route::post('/v1/shops/{id}/credit-limit-requests', [ShopCreditLimitRequestController::class, 'store']);
+    Route::post('/v1/mobile/shops/{id}/credit-limit-requests', [ShopCreditLimitRequestController::class, 'store']);
+    Route::post('/credit-limit-requests/{id}/approve', [ShopCreditLimitRequestController::class, 'approve']);
+    Route::post('/v1/credit-limit-requests/{id}/approve', [ShopCreditLimitRequestController::class, 'approve']);
+    Route::post('/credit-limit-requests/{id}/reject', [ShopCreditLimitRequestController::class, 'reject']);
+    Route::post('/v1/credit-limit-requests/{id}/reject', [ShopCreditLimitRequestController::class, 'reject']);
 
     // GPS Location Routes
     Route::apiResource('gps-locations', ShopGpsLocationController::class);
@@ -110,7 +129,11 @@ Route::middleware('auth:sanctum')->group(function () {
     // Operational Resources
     Route::apiResource('dsr-trips', DsrTripController::class);
     Route::apiResource('targets', TargetController::class);
+    Route::get('/v1/mobile/target', [TargetController::class, 'mobileCurrent']);
+    Route::match(['get', 'put'], '/payroll-settings', [PayrollController::class, 'settings']);
     Route::apiResource('payroll', PayrollController::class);
+    Route::apiResource('rep-advances', RepAdvanceController::class)->only(['index', 'store', 'destroy']);
+    Route::apiResource('expenses', ExpenseController::class)->except(['show']);
 
     // Agent Bank Account Management Routes
     Route::get('/bank-accounts-summary', [BankAccountController::class, 'getAccountSummary']);
@@ -119,6 +142,12 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::match(['patch', 'post'], '/v1/bank-accounts/{id}/toggle-status', [BankAccountController::class, 'toggleStatus']);
     Route::match(['patch', 'post'], '/bank-accounts/{id}/set-default', [BankAccountController::class, 'setDefault']);
     Route::match(['patch', 'post'], '/v1/bank-accounts/{id}/set-default', [BankAccountController::class, 'setDefault']);
+    foreach (['/bank-deposits', '/v1/bank-deposits'] as $depositPrefix) {
+        Route::get($depositPrefix, [\App\Http\Controllers\BankLedgerController::class, 'deposits']);
+        Route::post($depositPrefix.'/{id}/status', [\App\Http\Controllers\BankLedgerController::class, 'verifyDeposit']);
+    }
+    Route::get('/v1/fund-transfers', [\App\Http\Controllers\BankLedgerController::class, 'transfers']);
+    Route::post('/v1/fund-transfers', [\App\Http\Controllers\BankLedgerController::class, 'transfer']);
     Route::post('/bank-deposits', [BankAccountController::class, 'recordDeposit']);
     Route::post('/v1/bank-deposits', [BankAccountController::class, 'recordDeposit']);
     Route::apiResource('bank-accounts', BankAccountController::class);
@@ -129,6 +158,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::delete('/v1/bank-accounts/{id}', [BankAccountController::class, 'destroy']);
 
     Route::apiResource('branches', BranchController::class);
+    Route::apiResource('branch-admins', BranchAdminController::class)->except(['show']);
+    Route::apiResource('v1/branch-admins', BranchAdminController::class)->except(['show'])->names('v1.branch-admins');
     Route::apiResource('reps', RepController::class);
     Route::apiResource('categories', CategoryController::class);
     Route::apiResource('items', ItemController::class);
@@ -137,6 +168,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/v1/mobile/routes', [RouteController::class, 'index']);
 
     // Stock & Inventory Management Routes
+    Route::get('/v1/branch-stock-transfers', [\App\Http\Controllers\BranchStockTransferController::class, 'index']);
+    Route::post('/v1/branch-stock-transfers', [\App\Http\Controllers\BranchStockTransferController::class, 'store']);
     Route::get('/stocks', [StockController::class, 'index']);
     Route::get('/stocks/branch', [StockController::class, 'fetchStockByBranch']);
     Route::get('/stocks/{id}', [StockController::class, 'show']);
@@ -169,6 +202,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::apiResource('grn', GrnController::class);
 
     // Sales & Sales Items Routes
+    Route::post('/v1/mobile/cash-deposits', [MobileSaleController::class, 'storeCashDeposit']);
+    Route::delete('/v1/mobile/cash-deposits/{id}', [MobileSaleController::class, 'destroyCashDeposit'])->whereNumber('id');
+    Route::get('/v1/mobile/daily-settlement/history', [MobileSaleController::class, 'getDailySettlementHistory']);
     Route::get('/v1/mobile/daily-settlement', [MobileSaleController::class, 'getDailySettlementSheet']);
     Route::post('/v1/mobile/daily-settlement', [MobileSaleController::class, 'storeDailySettlementSheet']);
     Route::get('/v1/daily-settlement', [MobileSaleController::class, 'getDailySettlementSheet']);
@@ -186,6 +222,7 @@ Route::middleware('auth:sanctum')->group(function () {
 
     Route::get('/v1/sales', [SaleController::class, 'index']);
     Route::post('/v1/sales', [SaleController::class, 'store']);
+    Route::post('/v1/sales/manual-route', [SaleController::class, 'storeManualRoute']);
     Route::get('/v1/sales/{id}', [SaleController::class, 'show']);
     Route::apiResource('sales', SaleController::class);
 

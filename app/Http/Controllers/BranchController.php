@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Http\Traits\ApiResponse;
 use App\Models\Branch;
+use App\Services\BranchScope;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
@@ -16,12 +17,15 @@ class BranchController extends Controller
     /**
      * Display a listing of branches.
      */
-    public function index()
+    public function index(Request $request)
     {
         try {
+            $scopedBranchIds = BranchScope::branchIds($request->user());
             $branches = Branch::with(['stocks' => function ($q) {
                 $q->whereNull('referrer_id');
-            }])->latest()->get()->map(function ($branch) {
+            }])
+                ->when($scopedBranchIds !== null, fn ($q) => $q->whereIn('id', $scopedBranchIds))
+                ->latest()->get()->map(function ($branch) {
                 $actualStockSum = (float) $branch->stocks->sum(function ($s) {
                     return (float) ($s->total_value ?? ($s->quantity * $s->unit_cost));
                 });
@@ -51,12 +55,18 @@ class BranchController extends Controller
      */
     public function store(Request $request)
     {
+        BranchScope::requireGlobalAdmin($request->user());
         try {
+            if (!$request->has('opening_cash_in_hand') && $request->has('openingCashInHand')) {
+                $request->merge(['opening_cash_in_hand' => $request->input('openingCashInHand')]);
+            }
             $validated = $request->validate([
                 'name' => 'required|string|max:255',
                 'code' => 'required|string|max:50|unique:branches,code',
                 'address' => 'nullable|string',
+                'opening_cash_in_hand' => 'nullable|numeric|min:0|decimal:0,2',
             ]);
+            $validated['opening_cash_in_hand'] = round((float) ($validated['opening_cash_in_hand'] ?? 0), 2);
 
             $branch = Branch::create($validated);
 
@@ -83,8 +93,9 @@ class BranchController extends Controller
     /**
      * Display the specified branch.
      */
-    public function show($id)
+    public function show(Request $request, $id)
     {
+        BranchScope::ensureBranch($request->user(), $id);
         try {
             $branch = Branch::with(['stocks' => function ($q) {
                 $q->whereNull('referrer_id')->with('item.category');
@@ -109,6 +120,8 @@ class BranchController extends Controller
                 'Branch details retrieved successfully',
                 200
             );
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $he) {
+            throw $he;
         } catch (Throwable $th) {
             return $this->errorResponse(
                 'Failed to retrieve branch',
@@ -123,6 +136,7 @@ class BranchController extends Controller
      */
     public function update(Request $request, $id)
     {
+        BranchScope::requireGlobalAdmin($request->user());
         try {
             $branch = Branch::find($id);
 
@@ -131,6 +145,10 @@ class BranchController extends Controller
                     'Branch not found',
                     404
                 );
+            }
+
+            if (!$request->has('opening_cash_in_hand') && $request->has('openingCashInHand')) {
+                $request->merge(['opening_cash_in_hand' => $request->input('openingCashInHand')]);
             }
 
             $validated = $request->validate([
@@ -143,7 +161,11 @@ class BranchController extends Controller
                     Rule::unique('branches', 'code')->ignore($branch->id),
                 ],
                 'address' => 'nullable|string',
+                'opening_cash_in_hand' => 'nullable|numeric|min:0|decimal:0,2',
             ]);
+            if (array_key_exists('opening_cash_in_hand', $validated)) {
+                $validated['opening_cash_in_hand'] = round((float) ($validated['opening_cash_in_hand'] ?? 0), 2);
+            }
 
             $branch->update($validated);
 
@@ -170,8 +192,9 @@ class BranchController extends Controller
     /**
      * Remove the specified branch.
      */
-    public function destroy($id)
+    public function destroy(Request $request, $id)
     {
+        BranchScope::requireGlobalAdmin($request->user());
         try {
             $branch = Branch::find($id);
 

@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\Route;
+use App\Services\BranchScope;
 use Illuminate\Http\Request;
 
 class RouteController extends Controller
@@ -32,9 +33,10 @@ class RouteController extends Controller
     public function index(Request $request)
     {
         $query = Route::with(['branch', 'referrer'])->withCount('shops');
-
-        if ($request->filled('branch_id')) {
-            $query->where('branch_id', $request->query('branch_id'));
+        if ($request->user()->role === 'DSR_REP') {
+            $query->where('id', $request->user()->dsrProfile?->assigned_route_id ?? 0);
+        } elseif (($scopedBranchIds = BranchScope::filterBranchIds($request->user(), $request->query('branch_id'))) !== null) {
+            $query->whereIn('branch_id', $scopedBranchIds);
         }
 
         if ($request->filled('assigned_referrer_id')) {
@@ -61,6 +63,17 @@ class RouteController extends Controller
 
     public function store(Request $request)
     {
+        if (($scopedBranchIds = BranchScope::branchIds($request->user())) !== null) {
+            $requestedBranch = $request->input('branch_id') ?? $request->input('branchId');
+            if ($requestedBranch !== null) {
+                BranchScope::ensureBranch($request->user(), $requestedBranch, 'You can only create routes for your assigned branch.');
+                $resolvedBranch = (int) $requestedBranch;
+            } else {
+                $resolvedBranch = $scopedBranchIds[0];
+            }
+            $request->merge(['branch_id' => $resolvedBranch, 'branchId' => $resolvedBranch]);
+        }
+
         $validated = $request->validate([
             'branch_id' => 'required',
             'route_name' => 'required|string|max:255',
@@ -89,7 +102,7 @@ class RouteController extends Controller
         ], 201);
     }
 
-    public function show($id)
+    public function show(Request $request, $id)
     {
         $route = Route::find($id);
         if (!$route) {
@@ -98,6 +111,7 @@ class RouteController extends Controller
                 'message' => 'Route not found'
             ], 444);
         }
+        BranchScope::ensureBranch($request->user(), $route->branch_id);
 
         return response()->json([
             'success' => true,
@@ -114,8 +128,9 @@ class RouteController extends Controller
                 'message' => 'Route not found'
             ], 404);
         }
-
+        BranchScope::ensureBranch($request->user(), $route->branch_id);
         $branchId = $request->input('branch_id') ?? $request->input('branchId') ?? $route->branch_id;
+        BranchScope::ensureBranch($request->user(), $branchId);
         $routeName = $request->input('route_name') ?? $request->input('routeName') ?? $route->route_name;
         $routeCode = $request->input('route_code') ?? $request->input('routeCode') ?? $route->route_code;
         $description = $request->has('description') ? $request->input('description') : $route->description;
@@ -138,7 +153,7 @@ class RouteController extends Controller
         ]);
     }
 
-    public function destroy($id)
+    public function destroy(Request $request, $id)
     {
         $route = Route::find($id);
         if (!$route) {
@@ -147,6 +162,7 @@ class RouteController extends Controller
                 'message' => 'Route not found'
             ], 404);
         }
+        BranchScope::ensureBranch($request->user(), $route->branch_id);
 
         $route->delete();
 

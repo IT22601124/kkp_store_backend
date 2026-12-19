@@ -13,6 +13,7 @@ class BankAccount extends Model
 
     protected $fillable = [
         'user_id',
+        'branch_id',
         'bank_name',
         'account_number',
         'account_name',
@@ -27,6 +28,7 @@ class BankAccount extends Model
     ];
 
     protected $casts = [
+        'branch_id' => 'integer',
         'opening_balance' => 'decimal:2',
         'current_balance' => 'decimal:2',
         'is_default' => 'boolean',
@@ -36,6 +38,11 @@ class BankAccount extends Model
     public function user()
     {
         return $this->belongsTo(User::class, 'user_id');
+    }
+
+    public function branch()
+    {
+        return $this->belongsTo(Branch::class, 'branch_id');
     }
 
     public function salePayments()
