@@ -1852,4 +1852,193 @@ class WebWorkflowTest extends TestCase
             ->assertJsonCount(2, 'goals.item_breakdown');
     }
 
+    public function test_dsr_bank_cash_credit_and_cheque_are_staged_until_agent_approves_settlement(): void
+    {
+        $data = $this->fixture();
+        $account = $this->account('GATE-1', 1000);
+        $account->update(['branch_id' => $data['branch']->id]);
+
+        $repStock = RepStock::create(['rep_id' => $data['rep']->id, 'status' => 'APPROVED', 'total_value' => 2000]);
+        AcceptedRequestItem::create(['rep_stock_id' => $repStock->id, 'item_id' => $data['item']->id,
+            'batch_number' => 'GATE-B1', 'quantity' => 20]);
+
+        // Prior posted shop credit of 400
+        Sale::create([
+            'sale_code' => 'OLD-CREDIT-1',
+            'rep_id' => $data['rep']->id,
+            'shop_id' => $data['shop']->id,
+            'branch_id' => $data['branch']->id,
+            'sale_date' => now()->subDays(2),
+            'payment_type' => 'CREDIT',
+            'status' => 'COMPLETED',
+            'ledger_status' => 'POSTED',
+            'posted_at' => now()->subDays(2),
+            'total_amount' => 400,
+            'paid_amount' => 0,
+            'due_amount' => 400,
+        ]);
+        $data['shop']->update(['current_credit_balance' => 400]);
+
+        $branchAdmin = User::factory()->create([
+            'role' => 'BRANCH_ADMIN',
+            'branch_id' => $data['branch']->id,
+            'status' => 'ACTIVE',
+        ]);
+
+        // DSR creates a split sale (300 cash, 250 bank transfer, 150 cheque, 200 credit = 900)
+        $today = now()->format('Y-m-d');
+        Sanctum::actingAs($data['rep']);
+        $this->postJson('/api/v1/mobile/sales', [
+            'shop_id' => $data['shop']->id,
+            'sale_date' => $today,
+            'payment_type' => 'SPLIT',
+            'items' => [['item_id' => $data['item']->id, 'quantity' => 9, 'unit_price' => 100]],
+            'payments' => [
+                ['payment_type' => 'CASH', 'amount' => 300],
+                ['payment_type' => 'ONLINE', 'amount' => 250, 'bank_account_id' => $account->id, 'reference_number' => 'TXN-250'],
+                ['payment_type' => 'CHEQUE', 'amount' => 150, 'reference_number' => 'CHQ-150'],
+                ['payment_type' => 'CREDIT', 'amount' => 200],
+            ],
+        ])->assertCreated();
+
+        // DSR collects 100 against the older shop credit & deposits 150 cash into branch bank
+        $this->postJson('/api/v1/mobile/shops/'.$data['shop']->id.'/settle-credit', ['amount' => 100])->assertOk();
+        $this->postJson('/api/v1/mobile/cash-deposits', [
+            'bank_account_id' => $account->id,
+            'amount' => 150,
+            'date' => $today,
+            'slip_reference' => 'DSR-SLIP-150',
+        ])->assertCreated();
+
+        // Submit Daily DSR Settlement
+        $settlementId = $this->postJson('/api/v1/mobile/daily-settlement', ['date' => $today])
+            ->assertCreated()
+            ->json('data.id');
+
+        // BEFORE Agent approval: bank balance & shop credit must remain untouched, and live cash/cheques exclude pending amounts
+        $this->assertEquals(1000, (float) $account->fresh()->current_balance);
+        $this->assertEquals(400, (float) $data['shop']->fresh()->current_credit_balance);
+
+        // Even after Branch Admin approval, amounts must stay staged until Central Agent approves
+        Sanctum::actingAs($branchAdmin);
+        $this->postJson('/api/v1/daily-settlements/'.$settlementId.'/status', ['status' => 'APPROVED'])
+            ->assertOk()
+            ->assertJsonPath('data.is_agent_approved', false)
+            ->assertJsonPath('data.is_financial_posted', false);
+
+        $this->assertEquals(1000, (float) $account->fresh()->current_balance);
+        $this->assertEquals(400, (float) $data['shop']->fresh()->current_credit_balance);
+
+        Sanctum::actingAs($data['agent']);
+        $this->getJson('/api/v1/bank-accounts-summary')
+            ->assertOk()
+            ->assertJsonPath('data.current_cash_in_hand', 0)
+            ->assertJsonPath('data.cheques_collected', 0)
+            ->assertJsonPath('data.pending_settlement_totals.sheets_count', 1)
+            ->assertJsonPath('data.pending_settlement_totals.cash', 300)
+            ->assertJsonPath('data.pending_settlement_totals.credit_collected', 100)
+            ->assertJsonPath('data.pending_settlement_totals.bank_deposits', 150)
+            ->assertJsonPath('data.pending_settlement_totals.bank_transfers', 250)
+            ->assertJsonPath('data.pending_settlement_totals.credit_issued', 200)
+            ->assertJsonPath('data.pending_settlement_totals.cheques', 150);
+
+        // Central Agent approves -> posts Bank (+250 + 150 = 1400), Shop Credit (+200 - 100 = 500), Cash (300 + 100 - 150 = 250), Cheques (150)
+        $this->postJson('/api/v1/daily-settlements/'.$settlementId.'/status', ['status' => 'APPROVED'])
+            ->assertOk()
+            ->assertJsonPath('data.is_agent_approved', true)
+            ->assertJsonPath('data.is_financial_posted', true);
+
+        $this->assertEquals(1400, (float) $account->fresh()->current_balance);
+        $this->assertEquals(500, (float) $data['shop']->fresh()->current_credit_balance);
+
+        $this->getJson('/api/v1/bank-accounts-summary')
+            ->assertOk()
+            ->assertJsonPath('data.current_cash_in_hand', 250)
+            ->assertJsonPath('data.cheques_collected', 150)
+            ->assertJsonPath('data.pending_settlement_totals.sheets_count', 0);
+
+        // Repeating Agent approval is strictly idempotent
+        $this->postJson('/api/v1/daily-settlements/'.$settlementId.'/status', ['status' => 'APPROVED'])->assertOk();
+        $this->assertEquals(1400, (float) $account->fresh()->current_balance);
+        $this->assertEquals(500, (float) $data['shop']->fresh()->current_credit_balance);
+    }
+
+    public function test_branch_admin_granular_cash_bank_sub_permissions_enforce_display_and_action_routes(): void
+    {
+        $data = $this->fixture();
+        $account1 = $this->account('SUB-1', 500);
+        $account1->update(['branch_id' => $data['branch']->id]);
+        $account2 = $this->account('SUB-2', 200);
+        $account2->update(['branch_id' => $data['branch']->id]);
+
+        $deposit = DsrBankDeposit::create([
+            'bank_account_id' => $account1->id,
+            'branch_id' => $data['branch']->id,
+            'rep_id' => $data['rep']->id,
+            'deposit_date' => now(),
+            'amount' => 100,
+            'status' => 'CONFIRMED',
+        ]);
+
+        // Give Branch Admin only cash-in-hand view inside cash-bank (no deposit, transfer, manage-accounts, bank-transfers, verify-slips)
+        $created = $this->postJson('/api/v1/branch-admins', [
+            'name' => 'Restricted Cash Officer',
+            'phone' => '0779988776',
+            'password' => 'secret123',
+            'branch_ids' => [$data['branch']->id],
+            'permissions' => ['dashboard', 'cash-bank', 'cash-bank:cash-in-hand'],
+        ])->assertCreated()->json('data');
+
+        $admin = User::findOrFail($created['id']);
+        Sanctum::actingAs($admin);
+
+        $this->getJson('/api/v1/bank-accounts-summary')->assertOk();
+        $this->getJson('/api/v1/bank-deposits')->assertForbidden();
+        $this->getJson('/api/v1/bank-transfers')->assertForbidden();
+        $this->postJson('/api/v1/bank-accounts', [
+            'branch_id' => $data['branch']->id,
+            'bank_name' => 'Blocked Bank',
+            'account_number' => 'BLK-1',
+            'account_name' => 'Blocked',
+        ])->assertForbidden();
+        $this->postJson('/api/v1/bank-deposits', [
+            'bank_account_id' => $account1->id,
+            'branch_id' => $data['branch']->id,
+            'amount' => 50,
+        ])->assertForbidden();
+        $this->postJson('/api/v1/fund-transfers', [
+            'request_key' => (string) Str::uuid(),
+            'from_bank_account_id' => $account1->id,
+            'to_bank_account_id' => $account2->id,
+            'amount' => 50,
+        ])->assertForbidden();
+        $this->postJson('/api/v1/bank-deposits/'.$deposit->id.'/status', ['status' => 'VERIFIED'])->assertForbidden();
+
+        // Grant bank-transfers + deposit only
+        Sanctum::actingAs($data['agent']);
+        $this->putJson('/api/v1/branch-admins/'.$admin->id, [
+            'permissions' => ['dashboard', 'cash-bank', 'cash-bank:cash-in-hand', 'cash-bank:bank-transfers', 'cash-bank:deposit'],
+        ])->assertOk();
+
+        Sanctum::actingAs($admin->fresh());
+        $this->getJson('/api/v1/bank-deposits')->assertOk();
+        $this->postJson('/api/v1/bank-deposits', [
+            'bank_account_id' => $account1->id,
+            'branch_id' => $data['branch']->id,
+            'amount' => 50,
+        ])->assertCreated();
+        $this->postJson('/api/v1/bank-accounts', [
+            'branch_id' => $data['branch']->id,
+            'bank_name' => 'Still Blocked',
+            'account_number' => 'BLK-2',
+            'account_name' => 'Still Blocked',
+        ])->assertForbidden();
+        $this->postJson('/api/v1/fund-transfers', [
+            'request_key' => (string) Str::uuid(),
+            'from_bank_account_id' => $account1->id,
+            'to_bank_account_id' => $account2->id,
+            'amount' => 50,
+        ])->assertForbidden();
+    }
+
 }

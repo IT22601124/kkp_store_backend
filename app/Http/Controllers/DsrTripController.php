@@ -80,6 +80,7 @@ class DsrTripController extends Controller
             'notes' => $request->input('notes') ?? ''
         ]);
 
+        $isApprovedTrip = in_array(strtoupper((string) $trip->status), ['APPROVED', 'AUDITED_APPROVED'], true);
         if ($request->filled('bank_deposits') && is_array($request->input('bank_deposits'))) {
             $user = $request->user();
             foreach ($request->input('bank_deposits') as $bd) {
@@ -92,10 +93,14 @@ class DsrTripController extends Controller
                         'amount'          => (float)$bd['amount'],
                         'slip_reference'  => $bd['slip_reference'] ?? null,
                         'status'          => 'CONFIRMED',
+                        'ledger_status'   => $isApprovedTrip ? 'POSTED' : 'PENDING_SETTLEMENT',
+                        'posted_at'       => $isApprovedTrip ? now() : null,
                         'notes'           => $bd['notes'] ?? null,
                     ]);
 
-                    BankAccount::find($bd['bank_account_id'])?->increment('current_balance', (float)$bd['amount']);
+                    if ($isApprovedTrip) {
+                        BankAccount::find($bd['bank_account_id'])?->increment('current_balance', (float)$bd['amount']);
+                    }
                 }
             }
         }
@@ -127,6 +132,7 @@ class DsrTripController extends Controller
 
         $trip->update($request->all());
 
+        $isApprovedTrip = in_array(strtoupper((string) $trip->status), ['APPROVED', 'AUDITED_APPROVED'], true);
         if ($request->filled('bank_deposits') && is_array($request->input('bank_deposits'))) {
             $user = $request->user();
             foreach ($request->input('bank_deposits') as $bd) {
@@ -139,10 +145,14 @@ class DsrTripController extends Controller
                         'amount'          => (float)$bd['amount'],
                         'slip_reference'  => $bd['slip_reference'] ?? null,
                         'status'          => 'CONFIRMED',
+                        'ledger_status'   => $isApprovedTrip ? 'POSTED' : 'PENDING_SETTLEMENT',
+                        'posted_at'       => $isApprovedTrip ? now() : null,
                         'notes'           => $bd['notes'] ?? null,
                     ]);
 
-                    BankAccount::find($bd['bank_account_id'])?->increment('current_balance', (float)$bd['amount']);
+                    if ($isApprovedTrip) {
+                        BankAccount::find($bd['bank_account_id'])?->increment('current_balance', (float)$bd['amount']);
+                    }
                 }
             }
             $totalDeposits = DsrBankDeposit::where('dsr_trip_id', $trip->id)->sum('amount');

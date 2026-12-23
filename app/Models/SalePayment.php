@@ -14,6 +14,7 @@ class SalePayment extends Model
 
     protected $fillable = [
         'sale_id',
+        'daily_settlement_id',
         'request_key',
         'collected_by',
         'bank_account_id',
@@ -24,6 +25,8 @@ class SalePayment extends Model
         'notes',
         'slip_image',
         'status',
+        'ledger_status',
+        'posted_at',
         'verified_by',
         'verified_at',
         'rejection_reason',
@@ -32,6 +35,7 @@ class SalePayment extends Model
     protected $casts = [
         'amount' => 'decimal:2',
         'payment_date' => 'datetime',
+        'posted_at' => 'datetime',
         'verified_at' => 'datetime',
     ];
 

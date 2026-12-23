@@ -18,6 +18,7 @@ use App\Models\Shop;
 use App\Models\User;
 use App\Services\BranchScope;
 use App\Services\RepAccess;
+use App\Services\SettlementFinancialPoster;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
@@ -355,7 +356,7 @@ class MobileSaleController extends Controller
                     ? $settlementRecord->settlement_code
                     : ('SETTLE-' . now()->format('Ymd') . '-' . strtoupper(bin2hex(random_bytes(8))));
 
-                if ($settlementRecord && $settlementRecord->status === 'APPROVED') {
+                if ($settlementRecord && ($settlementRecord->status === 'APPROVED' || $settlementRecord->financial_posted_at !== null)) {
                     throw \Illuminate\Validation\ValidationException::withMessages(['status' => 'Approved settlements cannot be edited.']);
                 }
                 if ($settlementRecord) {
@@ -455,7 +456,9 @@ class MobileSaleController extends Controller
                         $lockedAccounts = BankAccount::whereIn('id', array_unique(array_merge(array_column($previous, 'bank_account_id'), array_column($incoming, 'bank_account_id'))))
                             ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
                         foreach ($old as $bd) {
-                            BankAccount::whereKey($bd->bank_account_id)->decrement('current_balance', (float) $bd->amount);
+                            if ($bd->ledger_status === 'POSTED') {
+                                BankAccount::whereKey($bd->bank_account_id)->decrement('current_balance', (float) $bd->amount);
+                            }
                         }
                         $settlementRecord->bankDeposits()->delete();
                         foreach ($incoming as $bd) {
@@ -467,13 +470,13 @@ class MobileSaleController extends Controller
                                 'dsr_trip_id' => $request->input('dsr_trip_id'),
                                 'deposit_date' => $date,
                                 'status' => 'CONFIRMED',
+                                'ledger_status' => 'PENDING_SETTLEMENT',
+                                'posted_at' => null,
                             ]);
-                            BankAccount::whereKey($bd['bank_account_id'])->increment('current_balance', (float) $bd['amount']);
                         }
                     }
                 } else {
                     // Attach any standalone cash-to-bank deposits made by the rep earlier today
-                    // without crediting the bank account again (balance was credited on deposit).
                     $attachData = ['daily_settlement_id' => $settlementRecord->id];
                     if ($request->filled('dsr_trip_id')) {
                         $attachData['dsr_trip_id'] = (int) $request->input('dsr_trip_id');
@@ -484,7 +487,25 @@ class MobileSaleController extends Controller
                         ->update($attachData);
                 }
 
-                return $settlementRecord->load(['items', 'rep', 'dsrTrip', 'bankDeposits.bankAccount', 'auditor:id,name,role']);
+                // Link any day sales & payments for this rep & date to the settlement record
+                $daySaleIds = Sale::where('rep_id', $repId)
+                    ->whereDate('sale_date', $date)
+                    ->pluck('id')
+                    ->all();
+                if ($daySaleIds !== []) {
+                    Sale::whereIn('id', $daySaleIds)
+                        ->whereNull('daily_settlement_id')
+                        ->update(['daily_settlement_id' => $settlementRecord->id]);
+                    SalePayment::whereIn('sale_id', $daySaleIds)
+                        ->whereNull('daily_settlement_id')
+                        ->update(['daily_settlement_id' => $settlementRecord->id]);
+                }
+                SalePayment::where('collected_by', $repId)
+                    ->whereDate('payment_date', $date)
+                    ->whereNull('daily_settlement_id')
+                    ->update(['daily_settlement_id' => $settlementRecord->id]);
+
+                return $settlementRecord->load(['items', 'rep', 'dsrTrip', 'bankDeposits.bankAccount', 'auditor:id,name,role', 'agentApprover:id,name,role']);
             });
 
             return $this->successResponse($settlement, 'Daily settlement sheet submitted and saved to database successfully', 201);
@@ -615,16 +636,17 @@ class MobileSaleController extends Controller
                 'slip_reference' => $validated['slip_reference'] ?? null,
                 'deposit_slip_image' => $slipPath,
                 'status' => 'CONFIRMED',
+                'ledger_status' => 'PENDING_SETTLEMENT',
+                'posted_at' => null,
                 'notes' => $validated['notes'] ?? null,
             ]);
-
-            $account->increment('current_balance', $amount);
 
             $newDeposited = round($alreadyDeposited + $amount, 2);
 
             return [
                 'deposit' => $deposit->load('bankAccount'),
-                'updated_balance' => (float) $account->fresh()->current_balance,
+                'updated_balance' => (float) $account->current_balance,
+                'ledger_status' => 'PENDING_SETTLEMENT',
                 'total_cash_deposited_to_bank' => $newDeposited,
                 'remaining_cash_in_hand' => round(max(0.0, $totalCashAvailable - $newDeposited), 2),
             ];
@@ -665,14 +687,16 @@ class MobileSaleController extends Controller
                 ? DailySettlement::whereKey($deposit->daily_settlement_id)->lockForUpdate()->first()
                 : DailySettlement::where('rep_id', $rep->id)->whereDate('settlement_date', $depositDate)->lockForUpdate()->first();
 
-            if ($settlement && $settlement->status === 'APPROVED') {
+            if ($settlement && ($settlement->status === 'APPROVED' || $settlement->financial_posted_at !== null)) {
                 throw \Illuminate\Validation\ValidationException::withMessages([
                     'status' => 'Deposits linked to an approved settlement cannot be removed.',
                 ]);
             }
 
             $account = BankAccount::whereKey($deposit->bank_account_id)->lockForUpdate()->firstOrFail();
-            $account->decrement('current_balance', (float) $deposit->amount);
+            if ($deposit->ledger_status === 'POSTED') {
+                $account->decrement('current_balance', (float) $deposit->amount);
+            }
             $deposit->delete();
 
             $summary = app(\App\Services\SettlementSummary::class)->forRep((int) $rep->id, $depositDate);
@@ -702,7 +726,7 @@ class MobileSaleController extends Controller
             'status' => 'nullable|string|in:SUBMITTED,APPROVED,REJECTED,PENDING',
         ]);
 
-        $query = DailySettlement::with(['items.item', 'dsrTrip', 'bankDeposits.bankAccount', 'auditor:id,name,role'])
+        $query = DailySettlement::with(['items.item', 'dsrTrip', 'bankDeposits.bankAccount', 'auditor:id,name,role', 'agentApprover:id,name,role'])
             ->where('rep_id', $request->user()->id);
 
         if (!empty($filters['date'])) {
@@ -743,7 +767,7 @@ class MobileSaleController extends Controller
         abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN']), 403);
         try {
             $scopedBranchIds = BranchScope::branchIds($request->user());
-            $query = DailySettlement::with(['items.item', 'rep.dsrProfile', 'dsrTrip.route', 'bankDeposits.bankAccount', 'auditor:id,name,role'])
+            $query = DailySettlement::with(['items.item', 'rep.dsrProfile', 'dsrTrip.route', 'bankDeposits.bankAccount', 'auditor:id,name,role', 'agentApprover:id,name,role'])
                 ->when($scopedBranchIds !== null, fn ($q) => $q->whereHas('rep.dsrProfile', fn ($pq) => $pq->whereIn('branch_id', $scopedBranchIds)));
 
             if ($request->has('rep_id')) {
@@ -786,7 +810,7 @@ class MobileSaleController extends Controller
     {
         abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN']), 403);
         try {
-            $settlement = DailySettlement::with(['items.item', 'rep.dsrProfile', 'dsrTrip', 'bankDeposits.bankAccount', 'auditor:id,name,role'])->find($id);
+            $settlement = DailySettlement::with(['items.item', 'rep.dsrProfile', 'dsrTrip', 'bankDeposits.bankAccount', 'auditor:id,name,role', 'agentApprover:id,name,role'])->find($id);
 
             if (!$settlement) {
                 return $this->errorResponse('Daily settlement record not found', 404);
@@ -804,11 +828,18 @@ class MobileSaleController extends Controller
 
             [$settlement, $deliveryIds] = DB::transaction(function () use ($request, $settlement) {
                 User::whereKey($settlement->rep_id)->lockForUpdate()->first();
-                $settlement->refresh()->load('auditor:id,name,role');
+                $settlement->refresh()->load(['auditor:id,name,role', 'agentApprover:id,name,role']);
                 $previousStatus = $settlement->status;
                 $nextStatus = $request->input('status');
                 $actor = $request->user();
                 $deliveryIds = [];
+
+                if ($settlement->financial_posted_at !== null && $nextStatus !== 'APPROVED') {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        'status' => 'Settlements already approved and financially posted by a Central Agent cannot be reverted.',
+                    ]);
+                }
+
                 $isAgentSignOffOnBranchApproved =
                     $previousStatus === 'APPROVED'
                     && $nextStatus === 'APPROVED'
@@ -828,7 +859,18 @@ class MobileSaleController extends Controller
                 if ($request->filled('notes')) {
                     $settlement->notes = $request->input('notes');
                 }
+                if ($nextStatus === 'APPROVED' && $actor->isGlobalAdmin()) {
+                    if (!$settlement->agent_approved_by) {
+                        $settlement->agent_approved_by = $actor->id;
+                        $settlement->agent_approved_at = now();
+                    }
+                }
                 $settlement->save();
+
+                // Post DSR Cash, Bank, Credit & Cheque ledgers ONLY when approved by Central Agent.
+                if ($nextStatus === 'APPROVED' && $actor->isGlobalAdmin()) {
+                    $settlement = app(SettlementFinancialPoster::class)->post($settlement);
+                }
 
                 // Notify only when the status actually changes. The inbox
                 // record is always saved; an FCM delivery is queued when the
@@ -885,7 +927,7 @@ class MobileSaleController extends Controller
                 SendRepBroadcastNotification::dispatchSync($deliveryId);
             }
 
-            $settlement->load('auditor:id,name,role');
+            $settlement->load(['auditor:id,name,role', 'agentApprover:id,name,role']);
 
             return $this->successResponse($settlement, 'Daily settlement status updated successfully');
         } catch (\Illuminate\Validation\ValidationException | \Illuminate\Database\Eloquent\ModelNotFoundException | \Symfony\Component\HttpKernel\Exception\HttpException $th) {

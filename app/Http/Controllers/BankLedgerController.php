@@ -15,6 +15,7 @@ class BankLedgerController extends Controller
 {
     public function deposits(Request $request)
     {
+        abort_unless($request->user()?->hasSectionPermission(['cash-bank:bank-transfers', 'dsr-audit', 'reports']), 403, 'You do not have permission to view bank deposits.');
         $scopedBranchIds = BranchScope::branchIds($request->user());
         $rows = DsrBankDeposit::with(['bankAccount', 'branch:id,name,code', 'rep.dsrProfile'])
             ->when($scopedBranchIds !== null, fn ($q) => $q->where(function ($sub) use ($scopedBranchIds) {
@@ -28,6 +29,7 @@ class BankLedgerController extends Controller
 
     public function verifyDeposit(Request $request, int $id)
     {
+        abort_unless($request->user()?->hasSectionPermission(['cash-bank:verify-slips', 'dsr-audit']), 403, 'You do not have permission to verify bank slips.');
         $data = $request->validate(['status' => 'required|in:VERIFIED,REJECTED', 'notes' => 'nullable|string|max:2000']);
         $deposit = DB::transaction(function () use ($request, $id, $data) {
             $deposit = DsrBankDeposit::with(['bankAccount', 'rep.dsrProfile'])->findOrFail($id);
@@ -41,11 +43,14 @@ class BankLedgerController extends Controller
             }
             $deposit = DsrBankDeposit::whereKey($id)->lockForUpdate()->firstOrFail();
             $account = BankAccount::whereKey($deposit->bank_account_id)->lockForUpdate()->firstOrFail();
-            // Existing deposits were credited when recorded. Verification must never credit twice.
-            $wasCredited = $deposit->status !== 'REJECTED';
-            $willBeCredited = $data['status'] !== 'REJECTED';
-            if ($wasCredited !== $willBeCredited) {
-                $account->increment('current_balance', ($willBeCredited ? 1 : -1) * (float) $deposit->amount);
+            // Only deposits already posted to ledger have touched current_balance.
+            // Pending-settlement deposits stay staged until Agent settlement approval.
+            if ($deposit->ledger_status === 'POSTED') {
+                $wasCredited = $deposit->status !== 'REJECTED';
+                $willBeCredited = $data['status'] !== 'REJECTED';
+                if ($wasCredited !== $willBeCredited) {
+                    $account->increment('current_balance', ($willBeCredited ? 1 : -1) * (float) $deposit->amount);
+                }
             }
             $deposit->update(['status' => $data['status'], 'verified_by' => $request->user()->id,
                 'verified_at' => now(), 'notes' => $data['notes'] ?? $deposit->notes]);
@@ -58,6 +63,7 @@ class BankLedgerController extends Controller
 
     public function transfers(Request $request)
     {
+        abort_unless($request->user()?->hasSectionPermission(['cash-bank:bank-transfers', 'cash-bank:transfer', 'reports']), 403, 'You do not have permission to view bank transfers.');
         $scopedBranchIds = BranchScope::branchIds($request->user());
         $rows = BankFundTransfer::with(['fromAccount', 'toAccount'])
             ->when($scopedBranchIds !== null, fn ($q) => $q->where(function ($sub) use ($scopedBranchIds) {
@@ -70,6 +76,7 @@ class BankLedgerController extends Controller
 
     public function transfer(Request $request)
     {
+        abort_unless($request->user()?->hasSectionPermission('cash-bank:transfer'), 403, 'You do not have permission to perform inter-bank fund transfers.');
         $data = $request->validate([
             'request_key' => 'required|uuid',
             'from_bank_account_id' => 'required|integer|exists:bank_accounts,id',

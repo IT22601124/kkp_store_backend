@@ -183,6 +183,7 @@ class BankTransferController extends Controller
 
     public function index(Request $request)
     {
+        abort_unless($request->user()?->hasSectionPermission(['cash-bank:bank-transfers', 'dsr-audit', 'reports']), 403, 'You do not have permission to view bank transfers.');
         try {
             $query = SalePayment::with([
                 'bankAccount',
@@ -300,6 +301,7 @@ class BankTransferController extends Controller
      */
     public function show(Request $request, $id)
     {
+        abort_unless($request->user()?->hasSectionPermission(['cash-bank:bank-transfers', 'dsr-audit', 'reports']), 403, 'You do not have permission to view bank transfers.');
         try {
             $payment = SalePayment::with([
                 'bankAccount',
@@ -330,6 +332,7 @@ class BankTransferController extends Controller
     public function verify(Request $request, $id)
     {
         abort_unless(in_array($request->user()->role, ['AGENT', 'SYSTEM_ADMIN', 'BRANCH_ADMIN']), 403);
+        abort_unless($request->user()?->hasSectionPermission(['cash-bank:verify-slips', 'dsr-audit']), 403, 'You do not have permission to verify bank slips.');
         $data = $request->validate(['status' => 'required|in:VERIFIED,REJECTED',
             'rejection_reason' => 'nullable|string|max:500', 'notes' => 'nullable|string|max:2000']);
         $payment = DB::transaction(function () use ($request, $id, $data) {
@@ -342,7 +345,7 @@ class BankTransferController extends Controller
             if ($sale->status === 'CANCELLED') {
                 throw \Illuminate\Validation\ValidationException::withMessages(['sale' => 'A cancelled sale cannot receive verified payments.']);
             }
-            if ($payment->bank_account_id && (($payment->status === 'REJECTED') !== ($data['status'] === 'REJECTED'))) {
+            if ($payment->ledger_status === 'POSTED' && $payment->bank_account_id && (($payment->status === 'REJECTED') !== ($data['status'] === 'REJECTED'))) {
                 $sign = $data['status'] === 'REJECTED' ? -1 : 1;
                 BankAccount::whereKey($payment->bank_account_id)->lockForUpdate()->firstOrFail()->increment('current_balance', $sign * (float) $payment->amount);
             }
@@ -353,7 +356,9 @@ class BankTransferController extends Controller
             $paid = (float) $sale->payments()->where('payment_type', '!=', 'CREDIT')->where('status', '!=', 'REJECTED')->sum('amount');
             $due = max(0, round((float) $sale->total_amount - $paid, 2));
             $sale->update(['paid_amount' => min((float) $sale->total_amount, $paid), 'due_amount' => $due]);
-            if ($sale->shop_id) \App\Models\Shop::whereKey($sale->shop_id)->increment('current_credit_balance', $due - $oldDue);
+            if ($sale->ledger_status === 'POSTED' && $sale->shop_id) {
+                \App\Models\Shop::whereKey($sale->shop_id)->increment('current_credit_balance', $due - $oldDue);
+            }
             return $payment->load(['bankAccount', 'sale.shop', 'sale.rep', 'verifiedBy:id,name,role']);
         }, 3);
         return $this->successResponse($payment, 'Payment verification saved');

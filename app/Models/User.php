@@ -36,6 +36,23 @@ class User extends Authenticatable
         'settings',
     ];
 
+    public const CASH_BANK_SUB_PERMISSIONS = [
+        'cash-bank:cash-in-hand',
+        'cash-bank:bank-accounts',
+        'cash-bank:bank-transfers',
+        'cash-bank:treasury-assets',
+        'cash-bank:deposit',
+        'cash-bank:transfer',
+        'cash-bank:manage-accounts',
+        'cash-bank:verify-slips',
+    ];
+
+    /** @return list<string> */
+    public static function allPermissionKeys(): array
+    {
+        return array_merge(self::PORTAL_SECTIONS, self::CASH_BANK_SUB_PERMISSIONS);
+    }
+
     /**
      * The attributes that are mass assignable.
      *
@@ -92,7 +109,7 @@ class User extends Authenticatable
         return in_array($this->role, ['AGENT', 'SYSTEM_ADMIN'], true);
     }
 
-    /** Check whether a BRANCH_ADMIN can access at least one of the given portal sections. */
+    /** Check whether a BRANCH_ADMIN can access at least one of the given portal sections or Cash & Bank sub-permissions. */
     public function hasSectionPermission(string|array $sections): bool
     {
         if (!$this->isBranchAdmin()) {
@@ -103,8 +120,21 @@ class User extends Authenticatable
             return true;
         }
 
-        $required = (array) $sections;
-        return count(array_intersect($required, $this->permissions)) > 0;
+        $hasExplicitCashBankSubs = count(array_intersect(self::CASH_BANK_SUB_PERMISSIONS, $this->permissions)) > 0;
+        foreach ((array) $sections as $section) {
+            if (in_array($section, self::CASH_BANK_SUB_PERMISSIONS, true)) {
+                if (in_array('cash-bank', $this->permissions, true)
+                    && (!$hasExplicitCashBankSubs || in_array($section, $this->permissions, true))) {
+                    return true;
+                }
+                continue;
+            }
+            if (in_array($section, $this->permissions, true)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public function branch()

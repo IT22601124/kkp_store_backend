@@ -26,11 +26,14 @@ class DsrBankDeposit extends Model
         'slip_reference',
         'deposit_slip_image',
         'status',
+        'ledger_status',
+        'posted_at',
         'notes',
     ];
 
     protected $casts = [
         'verified_at' => 'datetime',
+        'posted_at' => 'datetime',
         'deposit_date' => 'date',
         'amount' => 'decimal:2',
     ];

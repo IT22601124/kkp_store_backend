@@ -66,31 +66,74 @@ class ShopController extends Controller
                     return;
                 }
             }
+            $isDsrCollection = $request->user()?->role === 'DSR_REP';
             $invoices = Sale::where('shop_id', $shop->id)->where('status', 'COMPLETED')->where('due_amount', '>', 0)
-                ->when($request->user()->role === 'DSR_REP', fn ($q) => $q->where('rep_id', $request->user()->id))
+                ->when($isDsrCollection, fn ($q) => $q->where('rep_id', $request->user()->id))
                 ->orderBy('sale_date')->orderBy('id')->lockForUpdate()->get();
+
+            $pendingCollectionsBySale = SalePayment::whereIn('sale_id', $invoices->pluck('id')->all())
+                ->where('ledger_status', 'PENDING_SETTLEMENT')
+                ->where('notes', 'Credit collection')
+                ->where('status', '!=', 'REJECTED')
+                ->groupBy('sale_id')
+                ->selectRaw('sale_id, SUM(amount) as total_pending')
+                ->pluck('total_pending', 'sale_id');
+
+            $effectiveDueBySale = [];
+            $effectiveDueTotalCents = 0;
+            foreach ($invoices as $sale) {
+                $pendingForSale = (float) ($pendingCollectionsBySale[$sale->id] ?? 0);
+                $availCents = max(0, (int) round(((float) $sale->due_amount - $pendingForSale) * 100));
+                $effectiveDueBySale[$sale->id] = $availCents;
+                $effectiveDueTotalCents += $availCents;
+            }
+
+            $pendingCreditIssued = (float) Sale::where('shop_id', $shop->id)
+                ->where('status', 'COMPLETED')
+                ->where('ledger_status', 'PENDING_SETTLEMENT')
+                ->sum('due_amount');
+            $pendingCreditCollected = (float) SalePayment::whereHas('sale', fn ($q) => $q->where('shop_id', $shop->id))
+                ->where('ledger_status', 'PENDING_SETTLEMENT')
+                ->where('notes', 'Credit collection')
+                ->where('status', '!=', 'REJECTED')
+                ->sum('amount');
+            $effectiveShopBalanceCents = max(0, (int) round(((float) $shop->current_credit_balance + $pendingCreditIssued - $pendingCreditCollected) * 100));
+
             $remaining = (int) round((float) $data['amount'] * 100);
-            if ($remaining > (int) round((float) $invoices->sum('due_amount') * 100)
-                || $remaining > (int) round((float) $shop->current_credit_balance * 100)) {
+            if ($remaining > $effectiveDueTotalCents || $remaining > $effectiveShopBalanceCents) {
                 throw ValidationException::withMessages(['amount' => 'Amount exceeds your collectible invoice balance. Legacy shop debt needs reconciliation before collection.']);
             }
+
+            $collectionLedgerStatus = $isDsrCollection ? 'PENDING_SETTLEMENT' : 'POSTED';
+            $collectionPostedAt = $isDsrCollection ? null : now();
+
             foreach ($invoices as $sale) {
-                $taken = min($remaining, (int) round((float) $sale->due_amount * 100));
+                $availCents = $effectiveDueBySale[$sale->id] ?? 0;
+                if ($availCents <= 0) {
+                    continue;
+                }
+                $taken = min($remaining, $availCents);
                 SalePayment::create([
                     'sale_id' => $sale->id,
                     'request_key' => $requestKey,
                     'collected_by' => $request->user()->id,
                     'payment_type' => 'CASH', 'amount' => $taken / 100,
                     'payment_date' => now(), 'status' => 'CONFIRMED', 'notes' => 'Credit collection',
+                    'ledger_status' => $collectionLedgerStatus,
+                    'posted_at' => $collectionPostedAt,
                 ]);
-                $sale->update(['paid_amount' => round((float) $sale->paid_amount + $taken / 100, 2),
-                    'due_amount' => round((float) $sale->due_amount - $taken / 100, 2)]);
+                if (!$isDsrCollection) {
+                    $sale->update(['paid_amount' => round((float) $sale->paid_amount + $taken / 100, 2),
+                        'due_amount' => round((float) $sale->due_amount - $taken / 100, 2)]);
+                }
                 $remaining -= $taken;
                 if ($remaining === 0) {
                     break;
                 }
             }
-            $shop->decrement('current_credit_balance', (float) $data['amount']);
+            if (!$isDsrCollection) {
+                $shop->decrement('current_credit_balance', (float) $data['amount']);
+            }
         });
         return response()->json(['success' => true, 'message' => 'Collection applied to oldest unpaid invoices', 'data' => $this->formatShop($shop->fresh())]);
     }

@@ -399,6 +399,16 @@ class SaleController extends Controller
                 }
 
                 $saleBranchId = (int) ($request->input('branch_id') ?? 0);
+                $repUser = $repId ? User::find($repId) : null;
+                $isDsrSale = $repUser?->role === 'DSR_REP';
+                $saleLedgerStatus = $isDsrSale ? 'PENDING_SETTLEMENT' : 'POSTED';
+                $salePostedAt = $isDsrSale ? null : now();
+                $matchedSettlementId = $isDsrSale
+                    ? \App\Models\DailySettlement::where('rep_id', $repId)
+                        ->whereDate('settlement_date', \Illuminate\Support\Carbon::parse($request->input('sale_date') ?? now())->format('Y-m-d'))
+                        ->value('id')
+                    : null;
+
                 foreach ($paymentRecords as $pRecord) {
                     if ($pRecord['payment_type'] === 'CREDIT' || empty($pRecord['bank_account_id'])) {
                         continue;
@@ -427,9 +437,12 @@ class SaleController extends Controller
                     'shop_id' => $request->input('shop_id'),
                     'branch_id' => $request->input('branch_id'),
                     'dsr_trip_id' => $request->input('dsr_trip_id'),
+                    'daily_settlement_id' => $matchedSettlementId,
                     'sale_date' => $request->input('sale_date') ?? now(),
                     'payment_type' => $paymentType,
                     'status' => $request->input('status', 'COMPLETED'),
+                    'ledger_status' => $saleLedgerStatus,
+                    'posted_at' => $salePostedAt,
                     'subtotal' => $calculatedSubtotal,
                     'discount' => $overallDiscount,
                     'tax' => $tax,
@@ -465,6 +478,7 @@ class SaleController extends Controller
                         // when an agent is entering the sale on their behalf.
                         'collected_by' => $repId ?? $userId,
                         'sale_id' => $saleRecord->id,
+                        'daily_settlement_id' => $matchedSettlementId,
                         'bank_account_id' => $pRecord['bank_account_id'] ?? null,
                         'payment_type' => $pRecord['payment_type'],
                         'amount' => $pRecord['amount'],
@@ -473,15 +487,18 @@ class SaleController extends Controller
                         'notes' => $pRecord['notes'],
                         'slip_image' => $pRecord['slip_image'] ?? null,
                         'status' => $pRecord['status'] ?? 'CONFIRMED',
+                        'ledger_status' => $saleLedgerStatus,
+                        'posted_at' => $salePostedAt,
                     ]);
 
-                    if (!empty($pRecord['bank_account_id']) && $pRecord['amount'] > 0) {
+                    if (!$isDsrSale && !empty($pRecord['bank_account_id']) && $pRecord['amount'] > 0) {
                         BankAccount::find($pRecord['bank_account_id'])?->increment('current_balance', $pRecord['amount']);
                     }
                 }
 
                 // If due_amount > 0 and shop_id is set, increment shop's current credit balance
-                if ($request->filled('shop_id') && $dueAmount > 0) {
+                // only when immediately posted (DSR sales defer until Agent settlement approval)
+                if (!$isDsrSale && $request->filled('shop_id') && $dueAmount > 0) {
                     $shop = Shop::find($request->input('shop_id'));
                     if ($shop) {
                         $shop->increment('current_credit_balance', $dueAmount);
@@ -608,11 +625,11 @@ class SaleController extends Controller
                 if ($nextStatus === 'CANCELLED' && $sale->status !== 'CANCELLED') {
                     $sale->refresh();
                     if ($sale->rep_id) app(RepInventory::class)->restore((int) $sale->rep_id, $sale->id);
-                    if ($sale->shop_id && (float) $sale->due_amount > 0) {
+                    if ($sale->ledger_status === 'POSTED' && $sale->shop_id && (float) $sale->due_amount > 0) {
                         Shop::whereKey($sale->shop_id)->decrement('current_credit_balance', (float) $sale->due_amount);
                     }
                     foreach ($sale->payments as $payment) {
-                        if ($payment->bank_account_id && $payment->payment_type !== 'CREDIT' && $payment->status !== 'REJECTED') {
+                        if ($payment->ledger_status === 'POSTED' && $payment->bank_account_id && $payment->payment_type !== 'CREDIT' && $payment->status !== 'REJECTED') {
                             BankAccount::whereKey($payment->bank_account_id)->decrement('current_balance', (float) $payment->amount);
                         }
                         $payment->update(['status' => 'REJECTED']);

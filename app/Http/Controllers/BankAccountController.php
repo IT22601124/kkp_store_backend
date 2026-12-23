@@ -138,6 +138,7 @@ class BankAccountController extends Controller
      */
     public function store(Request $request)
     {
+        abort_unless($request->user()?->hasSectionPermission('cash-bank:manage-accounts'), 403, 'You do not have permission to manage bank accounts.');
         try {
             $validated = $request->validate([
                 'branch_id'       => 'nullable|integer|exists:branches,id',
@@ -232,8 +233,14 @@ class BankAccountController extends Controller
             }
             BranchScope::ensureBranch($request->user(), $account->branch_id);
 
-            $totalSalePayments = (float) $account->salePayments()->sum('amount');
-            $totalDsrDeposits = (float) $account->dsrBankDeposits()->sum('amount');
+            $totalSalePayments = (float) $account->salePayments()
+                ->where('status', '!=', 'REJECTED')
+                ->where('ledger_status', 'POSTED')
+                ->sum('amount');
+            $totalDsrDeposits = (float) $account->dsrBankDeposits()
+                ->where('status', '!=', 'REJECTED')
+                ->where('ledger_status', 'POSTED')
+                ->sum('amount');
 
             return $this->successResponse([
                 'account' => $account,
@@ -259,6 +266,7 @@ class BankAccountController extends Controller
      */
     public function update(Request $request, $id)
     {
+        abort_unless($request->user()?->hasSectionPermission('cash-bank:manage-accounts'), 403, 'You do not have permission to manage bank accounts.');
         try {
             $account = BankAccount::find($id);
 
@@ -343,6 +351,7 @@ class BankAccountController extends Controller
      */
     public function destroy(Request $request, $id)
     {
+        abort_unless($request->user()?->hasSectionPermission('cash-bank:manage-accounts'), 403, 'You do not have permission to manage bank accounts.');
         try {
             $account = BankAccount::find($id);
 
@@ -396,6 +405,7 @@ class BankAccountController extends Controller
      */
     public function toggleStatus(Request $request, $id)
     {
+        abort_unless($request->user()?->hasSectionPermission('cash-bank:manage-accounts'), 403, 'You do not have permission to manage bank accounts.');
         try {
             $account = BankAccount::find($id);
 
@@ -433,6 +443,7 @@ class BankAccountController extends Controller
      */
     public function setDefault(Request $request, $id)
     {
+        abort_unless($request->user()?->hasSectionPermission('cash-bank:manage-accounts'), 403, 'You do not have permission to manage bank accounts.');
         try {
             $account = BankAccount::find($id);
 
@@ -504,13 +515,22 @@ class BankAccountController extends Controller
 
             $cashSalesByBranch = [];
             $creditCashByBranch = [];
+            $chequesByBranch = [];
             $saleDatesWithRecords = [];
+
+            $pendingCashByBranch = [];
+            $pendingCreditCashByBranch = [];
+            $pendingChequesByBranch = [];
+            $pendingCreditIssuedByBranch = [];
+            $pendingBankTransfersByBranch = [];
+            $pendingBankDepositsByBranch = [];
+            $pendingSaleDatesWithRecords = [];
 
             $completedSales = Sale::with([
                 'rep.dsrProfile:user_id,branch_id',
                 'shop.route:id,branch_id',
-                'payments' => fn ($q) => $q->where('status', '!=', 'REJECTED')->where('payment_type', 'CASH'),
-            ])->where('status', 'COMPLETED')->get(['id', 'branch_id', 'rep_id', 'shop_id', 'sale_date', 'payment_type', 'paid_amount']);
+                'payments' => fn ($q) => $q->where('status', '!=', 'REJECTED'),
+            ])->where('status', 'COMPLETED')->get(['id', 'branch_id', 'rep_id', 'shop_id', 'sale_date', 'payment_type', 'paid_amount', 'due_amount', 'ledger_status']);
 
             foreach ($completedSales as $sale) {
                 $saleBranchId = (int) ($sale->branch_id ?: $sale->rep?->dsrProfile?->branch_id ?: $sale->shop?->route?->branch_id ?: 0);
@@ -518,22 +538,68 @@ class BankAccountController extends Controller
                     continue;
                 }
                 $branchKey = (string) ($saleBranchId ?: 'unassigned');
-                if ($sale->rep_id && $sale->sale_date) {
-                    $saleDatesWithRecords[$sale->rep_id . '|' . $sale->sale_date->format('Y-m-d')] = true;
-                }
-                if ($sale->payments->isNotEmpty()) {
-                    $cashSalesByBranch[$branchKey] = ($cashSalesByBranch[$branchKey] ?? 0.0)
-                        + (float) $sale->payments->where('notes', '!=', 'Credit collection')->sum('amount');
-                    $creditCashByBranch[$branchKey] = ($creditCashByBranch[$branchKey] ?? 0.0)
-                        + (float) $sale->payments->where('notes', 'Credit collection')->sum('amount');
-                } elseif (strtoupper((string) $sale->payment_type) === 'CASH' && (float) $sale->paid_amount > 0) {
-                    $cashSalesByBranch[$branchKey] = ($cashSalesByBranch[$branchKey] ?? 0.0) + (float) $sale->paid_amount;
+                $saleDateStr = $sale->sale_date ? $sale->sale_date->format('Y-m-d') : null;
+
+                if ($sale->ledger_status === 'POSTED') {
+                    if ($sale->rep_id && $saleDateStr) {
+                        $saleDatesWithRecords[$sale->rep_id . '|' . $saleDateStr] = true;
+                    }
+                    $postedPayments = $sale->payments->where('ledger_status', 'POSTED');
+                    if ($postedPayments->isNotEmpty()) {
+                        $cashSalesByBranch[$branchKey] = ($cashSalesByBranch[$branchKey] ?? 0.0)
+                            + (float) $postedPayments->where('payment_type', 'CASH')->where('notes', '!=', 'Credit collection')->sum('amount');
+                        $creditCashByBranch[$branchKey] = ($creditCashByBranch[$branchKey] ?? 0.0)
+                            + (float) $postedPayments->where('payment_type', 'CASH')->where('notes', 'Credit collection')->sum('amount');
+                        $chequesByBranch[$branchKey] = ($chequesByBranch[$branchKey] ?? 0.0)
+                            + (float) $postedPayments->where('payment_type', 'CHEQUE')->sum('amount');
+                    } elseif ($sale->payments->isEmpty()) {
+                        $salePayType = strtoupper((string) $sale->payment_type);
+                        if ($salePayType === 'CASH' && (float) $sale->paid_amount > 0) {
+                            $cashSalesByBranch[$branchKey] = ($cashSalesByBranch[$branchKey] ?? 0.0) + (float) $sale->paid_amount;
+                        } elseif ($salePayType === 'CHEQUE' && (float) $sale->paid_amount > 0) {
+                            $chequesByBranch[$branchKey] = ($chequesByBranch[$branchKey] ?? 0.0) + (float) $sale->paid_amount;
+                        }
+                    }
+
+                    // Posted credit sales may still have pending-settlement credit collections from today
+                    $pendingCollectionsOnPosted = $sale->payments
+                        ->where('ledger_status', 'PENDING_SETTLEMENT')
+                        ->where('notes', 'Credit collection');
+                    if ($pendingCollectionsOnPosted->isNotEmpty()) {
+                        $pendingCreditCashByBranch[$branchKey] = ($pendingCreditCashByBranch[$branchKey] ?? 0.0)
+                            + (float) $pendingCollectionsOnPosted->sum('amount');
+                    }
+                } else {
+                    if ($sale->rep_id && $saleDateStr) {
+                        $pendingSaleDatesWithRecords[$sale->rep_id . '|' . $saleDateStr] = true;
+                    }
+                    $pendingCreditIssuedByBranch[$branchKey] = ($pendingCreditIssuedByBranch[$branchKey] ?? 0.0) + (float) ($sale->due_amount ?? 0);
+                    if ($sale->payments->isNotEmpty()) {
+                        $pendingCashByBranch[$branchKey] = ($pendingCashByBranch[$branchKey] ?? 0.0)
+                            + (float) $sale->payments->where('payment_type', 'CASH')->where('notes', '!=', 'Credit collection')->sum('amount');
+                        $pendingCreditCashByBranch[$branchKey] = ($pendingCreditCashByBranch[$branchKey] ?? 0.0)
+                            + (float) $sale->payments->where('payment_type', 'CASH')->where('notes', 'Credit collection')->sum('amount');
+                        $pendingChequesByBranch[$branchKey] = ($pendingChequesByBranch[$branchKey] ?? 0.0)
+                            + (float) $sale->payments->where('payment_type', 'CHEQUE')->sum('amount');
+                        $pendingBankTransfersByBranch[$branchKey] = ($pendingBankTransfersByBranch[$branchKey] ?? 0.0)
+                            + (float) $sale->payments->whereIn('payment_type', ['ONLINE', 'CARD', 'BANK_TRANSFER', 'TRANSFER'])->sum('amount');
+                    } else {
+                        $salePayType = strtoupper((string) $sale->payment_type);
+                        if ($salePayType === 'CASH') {
+                            $pendingCashByBranch[$branchKey] = ($pendingCashByBranch[$branchKey] ?? 0.0) + (float) ($sale->paid_amount ?? 0);
+                        } elseif ($salePayType === 'CHEQUE') {
+                            $pendingChequesByBranch[$branchKey] = ($pendingChequesByBranch[$branchKey] ?? 0.0) + (float) ($sale->paid_amount ?? 0);
+                        } elseif (in_array($salePayType, ['ONLINE', 'CARD', 'BANK_TRANSFER', 'TRANSFER'], true)) {
+                            $pendingBankTransfersByBranch[$branchKey] = ($pendingBankTransfersByBranch[$branchKey] ?? 0.0) + (float) ($sale->paid_amount ?? 0);
+                        }
+                    }
                 }
             }
 
-            // Include standalone credit collection payments made on older invoices on days without new sales
+            // Include standalone posted credit collection payments made on older invoices on days without new sales
             $creditSettlementDates = SalePayment::with('sale:id,rep_id')
                 ->where('status', '!=', 'REJECTED')
+                ->where('ledger_status', 'POSTED')
                 ->where('payment_type', 'CASH')
                 ->where('notes', 'Credit collection')
                 ->whereNotNull('payment_date')
@@ -548,10 +614,11 @@ class BankAccountController extends Controller
                 }
             }
 
-            // Fallback for manual settlement snapshots that have no underlying Sale rows
-            $settlements = DailySettlement::with('rep.dsrProfile:user_id,branch_id')
-                ->get(['id', 'rep_id', 'settlement_date', 'total_cash_collected', 'total_credit_collected']);
-            foreach ($settlements as $settlement) {
+            // Fallback ONLY for Agent-approved & financially posted settlement snapshots without underlying Sale rows
+            $postedSettlements = DailySettlement::with('rep.dsrProfile:user_id,branch_id')
+                ->whereNotNull('financial_posted_at')
+                ->get(['id', 'rep_id', 'settlement_date', 'total_cash_collected', 'total_credit_collected', 'total_cheques_collected']);
+            foreach ($postedSettlements as $settlement) {
                 $dsBranchId = (int) ($settlement->rep?->dsrProfile?->branch_id ?: 0);
                 if ($scopedBranchIds !== null && !in_array($dsBranchId, $scopedBranchIds, true)) {
                     continue;
@@ -563,19 +630,49 @@ class BankAccountController extends Controller
                 $branchKey = (string) ($dsBranchId ?: 'unassigned');
                 $cashSalesByBranch[$branchKey] = ($cashSalesByBranch[$branchKey] ?? 0.0) + (float) ($settlement->total_cash_collected ?? 0);
                 $creditCashByBranch[$branchKey] = ($creditCashByBranch[$branchKey] ?? 0.0) + (float) ($settlement->total_credit_collected ?? 0);
+                $chequesByBranch[$branchKey] = ($chequesByBranch[$branchKey] ?? 0.0) + (float) ($settlement->total_cheques_collected ?? 0);
+            }
+
+            // Track pending settlement sheets count & manual snapshots awaiting Agent approval
+            $pendingSheetsCount = 0;
+            $pendingSheetsByBranch = [];
+            $unpostedSettlements = DailySettlement::with('rep.dsrProfile:user_id,branch_id')
+                ->whereNull('financial_posted_at')
+                ->where('status', '!=', 'REJECTED')
+                ->get(['id', 'rep_id', 'settlement_date', 'total_cash_collected', 'total_credit_collected', 'total_cheques_collected', 'total_online_collected', 'total_credit_issued']);
+            foreach ($unpostedSettlements as $settlement) {
+                $dsBranchId = (int) ($settlement->rep?->dsrProfile?->branch_id ?: 0);
+                if ($scopedBranchIds !== null && !in_array($dsBranchId, $scopedBranchIds, true)) {
+                    continue;
+                }
+                $branchKey = (string) ($dsBranchId ?: 'unassigned');
+                $pendingSheetsCount++;
+                $pendingSheetsByBranch[$branchKey] = ($pendingSheetsByBranch[$branchKey] ?? 0) + 1;
+                $dateKey = $settlement->rep_id . '|' . $settlement->settlement_date->format('Y-m-d');
+                if (!isset($pendingSaleDatesWithRecords[$dateKey]) && !isset($saleDatesWithRecords[$dateKey])) {
+                    $pendingCashByBranch[$branchKey] = ($pendingCashByBranch[$branchKey] ?? 0.0) + (float) ($settlement->total_cash_collected ?? 0);
+                    $pendingCreditCashByBranch[$branchKey] = ($pendingCreditCashByBranch[$branchKey] ?? 0.0) + (float) ($settlement->total_credit_collected ?? 0);
+                    $pendingChequesByBranch[$branchKey] = ($pendingChequesByBranch[$branchKey] ?? 0.0) + (float) ($settlement->total_cheques_collected ?? 0);
+                    $pendingBankTransfersByBranch[$branchKey] = ($pendingBankTransfersByBranch[$branchKey] ?? 0.0) + (float) ($settlement->total_online_collected ?? 0);
+                    $pendingCreditIssuedByBranch[$branchKey] = ($pendingCreditIssuedByBranch[$branchKey] ?? 0.0) + (float) ($settlement->total_credit_issued ?? 0);
+                }
             }
 
             $cashDepositedByBranch = [];
             $cashDeposits = DsrBankDeposit::with(['bankAccount:id,branch_id', 'rep.dsrProfile:user_id,branch_id'])
                 ->where('status', '!=', 'REJECTED')
-                ->get(['id', 'bank_account_id', 'branch_id', 'rep_id', 'amount']);
+                ->get(['id', 'bank_account_id', 'branch_id', 'rep_id', 'amount', 'ledger_status']);
             foreach ($cashDeposits as $deposit) {
                 $depBranchId = (int) ($deposit->branch_id ?: $deposit->rep?->dsrProfile?->branch_id ?: $deposit->bankAccount?->branch_id ?: 0);
                 if ($scopedBranchIds !== null && !in_array($depBranchId, $scopedBranchIds, true)) {
                     continue;
                 }
                 $branchKey = (string) ($depBranchId ?: 'unassigned');
-                $cashDepositedByBranch[$branchKey] = ($cashDepositedByBranch[$branchKey] ?? 0.0) + (float) $deposit->amount;
+                if ($deposit->ledger_status === 'POSTED') {
+                    $cashDepositedByBranch[$branchKey] = ($cashDepositedByBranch[$branchKey] ?? 0.0) + (float) $deposit->amount;
+                } else {
+                    $pendingBankDepositsByBranch[$branchKey] = ($pendingBankDepositsByBranch[$branchKey] ?? 0.0) + (float) $deposit->amount;
+                }
             }
 
             $expenseCashByBranch = [];
@@ -608,9 +705,17 @@ class BankAccountController extends Controller
                 $grnCashByBranch,
                 $cashSalesByBranch,
                 $creditCashByBranch,
+                $chequesByBranch,
                 $cashDepositedByBranch,
                 $expenseCashByBranch,
                 $payrollCashByBranch,
+                $pendingCashByBranch,
+                $pendingCreditCashByBranch,
+                $pendingChequesByBranch,
+                $pendingCreditIssuedByBranch,
+                $pendingBankTransfersByBranch,
+                $pendingBankDepositsByBranch,
+                $pendingSheetsByBranch,
                 &$currentCashByBranch
             ) {
                 $branchAccounts = $accounts->where('branch_id', $branch->id);
@@ -618,6 +723,7 @@ class BankAccountController extends Controller
                 $openingCash = round((float) ($branch->opening_cash_in_hand ?? 0), 2);
                 $cashSales = round((float) ($cashSalesByBranch[$key] ?? 0), 2);
                 $creditCash = round((float) ($creditCashByBranch[$key] ?? 0), 2);
+                $chequesCollected = round((float) ($chequesByBranch[$key] ?? 0), 2);
                 $grnCash = round((float) ($grnCashByBranch->get($key) ?? 0), 2);
                 $depositedToBank = round((float) ($cashDepositedByBranch[$key] ?? 0), 2);
                 $expenseCash = round((float) ($expenseCashByBranch[$key] ?? 0), 2);
@@ -626,19 +732,25 @@ class BankAccountController extends Controller
                 $currentCashByBranch[$key] = $cashInHand;
 
                 return [
-                    'branch_id'              => $branch->id,
-                    'branch_name'            => $branch->name,
-                    'branch_code'            => $branch->code,
-                    'bank_accounts_count'    => $branchAccounts->count(),
-                    'bank_balance'           => round((float) $branchAccounts->sum('current_balance'), 2),
-                    'opening_cash_in_hand'   => $openingCash,
-                    'cash_sales_collected'   => $cashSales,
-                    'credit_cash_collected'  => $creditCash,
-                    'grn_cash_payments'      => $grnCash,
-                    'cash_deposited_to_bank' => $depositedToBank,
-                    'expense_cash_payments'  => $expenseCash,
-                    'payroll_cash_payments'  => $payrollCash,
-                    'current_cash_in_hand'   => $cashInHand,
+                    'branch_id'                => $branch->id,
+                    'branch_name'              => $branch->name,
+                    'branch_code'              => $branch->code,
+                    'bank_accounts_count'      => $branchAccounts->count(),
+                    'bank_balance'             => round((float) $branchAccounts->sum('current_balance'), 2),
+                    'opening_cash_in_hand'     => $openingCash,
+                    'cash_sales_collected'     => $cashSales,
+                    'credit_cash_collected'    => $creditCash,
+                    'cheques_collected'        => $chequesCollected,
+                    'grn_cash_payments'        => $grnCash,
+                    'cash_deposited_to_bank'   => $depositedToBank,
+                    'expense_cash_payments'    => $expenseCash,
+                    'payroll_cash_payments'    => $payrollCash,
+                    'current_cash_in_hand'     => $cashInHand,
+                    'pending_cash_collected'   => round((float) ($pendingCashByBranch[$key] ?? 0) + (float) ($pendingCreditCashByBranch[$key] ?? 0), 2),
+                    'pending_cheques_collected'=> round((float) ($pendingChequesByBranch[$key] ?? 0), 2),
+                    'pending_credit_issued'    => round((float) ($pendingCreditIssuedByBranch[$key] ?? 0), 2),
+                    'pending_bank_inflow'      => round((float) ($pendingBankTransfersByBranch[$key] ?? 0) + (float) ($pendingBankDepositsByBranch[$key] ?? 0), 2),
+                    'pending_sheets_count'     => (int) ($pendingSheetsByBranch[$key] ?? 0),
                 ];
             })->values();
 
@@ -651,12 +763,15 @@ class BankAccountController extends Controller
                 2
             );
             $totalCashInHand = round(collect($currentCashByBranch)->sum() + $unassignedCashInHand, 2);
+            $totalChequesCollected = round((float) array_sum($chequesByBranch), 2);
 
             $unassignedAccounts = $accounts->whereNull('branch_id');
 
             $accountDetails = $accounts->map(function ($acc) {
-                $salePaymentsSum = (float) $acc->salePayments()->sum('amount');
-                $dsrDepositsSum = (float) $acc->dsrBankDeposits()->sum('amount');
+                $salePaymentsSum = (float) $acc->salePayments()->where('status', '!=', 'REJECTED')->where('ledger_status', 'POSTED')->sum('amount');
+                $dsrDepositsSum = (float) $acc->dsrBankDeposits()->where('status', '!=', 'REJECTED')->where('ledger_status', 'POSTED')->sum('amount');
+                $pendingSalesSum = (float) $acc->salePayments()->where('status', '!=', 'REJECTED')->where('ledger_status', 'PENDING_SETTLEMENT')->sum('amount');
+                $pendingDepositsSum = (float) $acc->dsrBankDeposits()->where('status', '!=', 'REJECTED')->where('ledger_status', 'PENDING_SETTLEMENT')->sum('amount');
 
                 return [
                     'id'                     => $acc->id,
@@ -674,6 +789,9 @@ class BankAccountController extends Controller
                     'total_sales_received'   => $salePaymentsSum,
                     'total_dsr_deposits'     => $dsrDepositsSum,
                     'total_inflow'           => $salePaymentsSum + $dsrDepositsSum,
+                    'pending_sales_received' => $pendingSalesSum,
+                    'pending_dsr_deposits'   => $pendingDepositsSum,
+                    'pending_inflow'         => $pendingSalesSum + $pendingDepositsSum,
                 ];
             });
 
@@ -689,6 +807,17 @@ class BankAccountController extends Controller
                 'payroll_cash_payments_by_branch'=> $payrollCashByBranch,
                 'current_cash_in_hand'           => $totalCashInHand,
                 'current_cash_in_hand_by_branch' => $currentCashByBranch,
+                'cheques_collected'              => $totalChequesCollected,
+                'cheques_collected_by_branch'    => $chequesByBranch,
+                'pending_settlement_totals'      => [
+                    'sheets_count'   => $pendingSheetsCount,
+                    'cash'           => round((float) array_sum($pendingCashByBranch), 2),
+                    'credit_collected'=> round((float) array_sum($pendingCreditCashByBranch), 2),
+                    'bank_deposits'  => round((float) array_sum($pendingBankDepositsByBranch), 2),
+                    'bank_transfers' => round((float) array_sum($pendingBankTransfersByBranch), 2),
+                    'credit_issued'  => round((float) array_sum($pendingCreditIssuedByBranch), 2),
+                    'cheques'        => round((float) array_sum($pendingChequesByBranch), 2),
+                ],
                 'unassigned_cash_in_hand'        => $unassignedCashInHand,
                 'unassigned_bank_accounts_count' => $unassignedAccounts->count(),
                 'unassigned_bank_balance'        => round((float) $unassignedAccounts->sum('current_balance'), 2),
@@ -711,6 +840,7 @@ class BankAccountController extends Controller
      */
     public function recordDeposit(Request $request)
     {
+        abort_unless($request->user()?->hasSectionPermission('cash-bank:deposit'), 403, 'You do not have permission to record cash deposits.');
         try {
             if (!$request->has('branch_id')) {
                 $aliasBranchId = $request->input('source_branch_id') ?? $request->input('sourceBranchId') ?? $request->input('branchId');
@@ -787,6 +917,8 @@ class BankAccountController extends Controller
                 'slip_reference'      => $validated['slip_reference'] ?? null,
                 'deposit_slip_image'  => $slipPath,
                 'status'              => 'CONFIRMED',
+                'ledger_status'       => 'POSTED',
+                'posted_at'           => now(),
                 'notes'               => $validated['notes'] ?? null,
             ]);
 

@@ -67,9 +67,10 @@ class BranchAdminController extends Controller
             return null;
         }
 
+        $allowed = User::allPermissionKeys();
         return array_values(array_unique(array_filter(
             array_map('strval', $permissions),
-            fn (string $section): bool => in_array($section, User::PORTAL_SECTIONS, true)
+            fn (string $section): bool => in_array($section, $allowed, true)
         )));
     }
 
@@ -87,7 +88,7 @@ class BranchAdminController extends Controller
                 'branch_ids' => 'required_without:branch_id|array|min:1',
                 'branch_ids.*' => 'integer|exists:branches,id',
                 'permissions' => 'nullable|array',
-                'permissions.*' => ['string', Rule::in(User::PORTAL_SECTIONS)],
+                'permissions.*' => ['string', Rule::in(User::allPermissionKeys())],
                 'password' => 'required|string|min:6',
                 'status' => 'nullable|in:ACTIVE,INACTIVE',
             ]);
@@ -152,7 +153,7 @@ class BranchAdminController extends Controller
                 'branch_ids' => 'sometimes|required|array|min:1',
                 'branch_ids.*' => 'integer|exists:branches,id',
                 'permissions' => 'nullable|array',
-                'permissions.*' => ['string', Rule::in(User::PORTAL_SECTIONS)],
+                'permissions.*' => ['string', Rule::in(User::allPermissionKeys())],
                 'password' => 'nullable|string|min:6',
                 'status' => 'sometimes|in:ACTIVE,INACTIVE',
             ]);

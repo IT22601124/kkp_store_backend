@@ -8,4 +8,5 @@ Route::get('/', function () {
 });
 
 Route::get('/health', [HealthController::class, 'checkHealth']);
+Route::view('/privacy-policy', 'privacy-policy');
 

@@ -19,9 +19,12 @@ class Sale extends Model
         'shop_id',
         'branch_id',
         'dsr_trip_id',
+        'daily_settlement_id',
         'sale_date',
         'payment_type',
         'status',
+        'ledger_status',
+        'posted_at',
         'subtotal',
         'discount',
         'tax',
@@ -38,6 +41,7 @@ class Sale extends Model
 
     protected $casts = [
         'sale_date' => 'datetime',
+        'posted_at' => 'datetime',
         'payment_due_date' => 'date:Y-m-d',
         'subtotal' => 'decimal:2',
         'discount' => 'decimal:2',

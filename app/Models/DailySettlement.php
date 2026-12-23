@@ -15,6 +15,9 @@ class DailySettlement extends Model
         'total_credit_collected',
         'audited_by',
         'audited_at',
+        'agent_approved_by',
+        'agent_approved_at',
+        'financial_posted_at',
         'rep_id',
         'dsr_trip_id',
         'settlement_date',
@@ -31,12 +34,14 @@ class DailySettlement extends Model
         'submitted_at',
     ];
 
-    protected $appends = ['audited_by_name', 'audited_by_role'];
+    protected $appends = ['audited_by_name', 'audited_by_role', 'agent_approved_by_name', 'is_agent_approved', 'is_financial_posted'];
 
     protected $casts = [
         'settlement_date' => 'date',
         'submitted_at' => 'datetime',
         'audited_at' => 'datetime',
+        'agent_approved_at' => 'datetime',
+        'financial_posted_at' => 'datetime',
         'total_sales_value' => 'decimal:2',
         'total_cash_collected' => 'decimal:2',
         'total_cheques_collected' => 'decimal:2',
@@ -53,6 +58,27 @@ class DailySettlement extends Model
     public function getAuditedByRoleAttribute(): ?string
     {
         return $this->relationLoaded('auditor') ? $this->auditor?->role : null;
+    }
+
+    public function getAgentApprovedByNameAttribute(): ?string
+    {
+        return $this->relationLoaded('agentApprover') ? $this->agentApprover?->name : null;
+    }
+
+    public function getIsAgentApprovedAttribute(): bool
+    {
+        return $this->agent_approved_at !== null
+            || ($this->status === 'APPROVED' && ($this->auditor?->role === null || in_array($this->auditor?->role, ['AGENT', 'SYSTEM_ADMIN'], true)));
+    }
+
+    public function getIsFinancialPostedAttribute(): bool
+    {
+        return $this->financial_posted_at !== null;
+    }
+
+    public function agentApprover()
+    {
+        return $this->belongsTo(User::class, 'agent_approved_by');
     }
 
     public function rep()
