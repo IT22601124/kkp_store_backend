@@ -18,9 +18,9 @@ class AgentSeeder extends Seeder
         $user = User::updateOrCreate(
             ['email' => 'agent@hutch.lk'],
             [
-                'name'              => 'Lanka Telecom Agency Admin',
+                'name'              => 'Sundaram Brothers',
                 'password'          => Hash::make('password'),
-                'phone'             => '+94761234567',
+                'phone'             => '0727337120',
                 'role'              => 'AGENT',
                 'status'            => 'ACTIVE',
                 'email_verified_at' => now(),
