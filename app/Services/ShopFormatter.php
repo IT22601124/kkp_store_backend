@@ -2,11 +2,72 @@
 
 namespace App\Services;
 
+use App\Models\Sale;
+use App\Models\SalePayment;
 use App\Models\Shop;
+use Illuminate\Support\Collection;
 
 class ShopFormatter
 {
-    public static function format(Shop $shop): array
+    /**
+     * Compute pending (unposted) DSR credit issued and credit collected per shop in two aggregate queries.
+     *
+     * @param  array<int>  $shopIds
+     * @return array{issued: array<int, float>, collected: array<int, float>}
+     */
+    public static function pendingCreditTotalsForShops(array $shopIds): array
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $shopIds))));
+        if ($ids === []) {
+            return ['issued' => [], 'collected' => []];
+        }
+
+        $issued = Sale::whereIn('shop_id', $ids)
+            ->where('status', 'COMPLETED')
+            ->where('ledger_status', 'PENDING_SETTLEMENT')
+            ->where('due_amount', '>', 0)
+            ->groupBy('shop_id')
+            ->selectRaw('shop_id, SUM(due_amount) as total')
+            ->pluck('total', 'shop_id')
+            ->map(fn ($v) => round((float) $v, 2))
+            ->all();
+
+        $collected = SalePayment::query()
+            ->join('sales', 'sales.id', '=', 'sale_payments.sale_id')
+            ->whereIn('sales.shop_id', $ids)
+            ->where('sales.status', 'COMPLETED')
+            ->where('sale_payments.ledger_status', 'PENDING_SETTLEMENT')
+            ->where('sale_payments.notes', 'Credit collection')
+            ->where('sale_payments.status', '!=', 'REJECTED')
+            ->groupBy('sales.shop_id')
+            ->selectRaw('sales.shop_id as shop_id, SUM(sale_payments.amount) as total')
+            ->pluck('total', 'shop_id')
+            ->map(fn ($v) => round((float) $v, 2))
+            ->all();
+
+        return [
+            'issued' => $issued,
+            'collected' => $collected,
+        ];
+    }
+
+    /**
+     * Format a collection of shops efficiently with batched pending credit totals.
+     */
+    public static function formatCollection(Collection $shops): Collection
+    {
+        if ($shops->isEmpty()) {
+            return collect();
+        }
+
+        $pendingTotals = self::pendingCreditTotalsForShops(
+            $shops->pluck('id')->map(fn ($id) => (int) $id)->all()
+        );
+
+        return $shops->map(fn (Shop $shop) => self::format($shop, $pendingTotals));
+    }
+
+    public static function format(Shop $shop, ?array $pendingTotals = null): array
     {
         $shop->loadMissing([
             'route:id,branch_id,route_name,assigned_referrer_id',
@@ -14,6 +75,18 @@ class ShopFormatter
             'unpaidCreditSales:id,shop_id,rep_id,payment_due_date',
             'pendingCreditLimitRequest',
         ]);
+
+        if ($pendingTotals === null) {
+            $pendingTotals = self::pendingCreditTotalsForShops([(int) $shop->id]);
+        }
+
+        $postedCreditBalance = round((float) $shop->current_credit_balance, 2);
+        $pendingCreditIssued = round((float) ($pendingTotals['issued'][$shop->id] ?? 0.0), 2);
+        $pendingCreditCollected = round((float) ($pendingTotals['collected'][$shop->id] ?? 0.0), 2);
+        $effectiveCreditBalance = max(
+            0.0,
+            round($postedCreditBalance + $pendingCreditIssued - $pendingCreditCollected, 2)
+        );
 
         $creditRepIds = $shop->unpaidCreditSales
             ->pluck('rep_id')
@@ -75,8 +148,16 @@ class ShopFormatter
             'longitude' => $shop->longitude !== null ? (float) $shop->longitude : null,
             'credit_limit' => (float) $shop->credit_limit,
             'creditLimit' => (float) $shop->credit_limit,
-            'current_credit_balance' => (float) $shop->current_credit_balance,
-            'currentCreditBalance' => (float) $shop->current_credit_balance,
+            'current_credit_balance' => $effectiveCreditBalance,
+            'currentCreditBalance' => $effectiveCreditBalance,
+            'effective_credit_balance' => $effectiveCreditBalance,
+            'effectiveCreditBalance' => $effectiveCreditBalance,
+            'posted_credit_balance' => $postedCreditBalance,
+            'postedCreditBalance' => $postedCreditBalance,
+            'pending_credit_issued' => $pendingCreditIssued,
+            'pendingCreditIssued' => $pendingCreditIssued,
+            'pending_credit_collected' => $pendingCreditCollected,
+            'pendingCreditCollected' => $pendingCreditCollected,
             'pending_credit_limit_request' => $pendingReqPayload,
             'pendingCreditLimitRequest' => $pendingReqPayload,
             'status' => strtoupper($shop->status ?? 'GOOD'),

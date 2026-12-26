@@ -66,7 +66,7 @@ class MobileShopController extends Controller
             }
 
             $shops = $query->get();
-            $formatted = $shops->map(fn($s) => $this->formatShop($s));
+            $formatted = ShopFormatter::formatCollection($shops);
 
             return $this->successResponse(
                 $formatted,
@@ -261,11 +261,13 @@ class MobileShopController extends Controller
                 return $this->errorResponse('Route ID (route_id / routeId) is required or user has no assigned route', 422);
             }
 
-            $shops = RepAccess::shops(Shop::query(), $request->user())->where('route_id', $routeId)
+            $shops = RepAccess::shops(Shop::query(), $request->user())
+                ->with(self::SHOP_EAGER_RELATIONS)
+                ->where('route_id', $routeId)
                 ->orderBy('id', 'desc')
                 ->get();
 
-            $formatted = $shops->map(fn($s) => $this->formatShop($s));
+            $formatted = ShopFormatter::formatCollection($shops);
 
             return $this->successResponse(
                 $formatted,
@@ -722,7 +724,10 @@ class MobileShopController extends Controller
         try {
             $query = RepAccess::shops(Shop::query(), $request->user())
                 ->with(self::SHOP_EAGER_RELATIONS)
-                ->where('current_credit_balance', '>', 0);
+                ->where(function ($q) {
+                    $q->where('current_credit_balance', '>', 0)
+                        ->orWhereHas('unpaidCreditSales');
+                });
 
             $branchId = $request->input('branch_id') ?? $request->input('branchId');
             if ($branchId !== null && $branchId !== '' && strtoupper((string) $branchId) !== 'ALL') {
@@ -758,9 +763,12 @@ class MobileShopController extends Controller
                 });
             }
 
-            $shops = $query->orderBy('current_credit_balance', 'desc')->get();
+            $shops = $query->get();
 
-            $formatted = $shops->map(fn($s) => $this->formatShop($s));
+            $formatted = ShopFormatter::formatCollection($shops)
+                ->filter(fn (array $s) => ($s['effective_credit_balance'] ?? 0) > 0.0001)
+                ->sortByDesc(fn (array $s) => (float) ($s['effective_credit_balance'] ?? 0))
+                ->values();
 
             return $this->successResponse(
                 $formatted,

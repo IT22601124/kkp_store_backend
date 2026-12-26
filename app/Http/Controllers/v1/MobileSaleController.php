@@ -170,12 +170,46 @@ class MobileSaleController extends Controller
             RepAccess::shop($request->user(), (int) $shopId);
             $sales = Sale::with(['salesItems.item', 'payments', 'rep:id,name'])
                 ->where('shop_id', $shopId)
+                ->where('status', 'COMPLETED')
                 ->when($request->user()->role === 'DSR_REP', fn ($q) => $q->where('rep_id', $request->user()->id))
                 ->where('due_amount', '>', 0)
                 ->orderBy('id', 'desc')
                 ->get();
 
-            return $this->successResponse($sales, 'Shop credit sales retrieved successfully');
+            $pendingBySale = $sales->isEmpty()
+                ? collect()
+                : SalePayment::whereIn('sale_id', $sales->pluck('id')->all())
+                    ->where('ledger_status', 'PENDING_SETTLEMENT')
+                    ->where('notes', 'Credit collection')
+                    ->where('status', '!=', 'REJECTED')
+                    ->groupBy('sale_id')
+                    ->selectRaw('sale_id, SUM(amount) as total_pending')
+                    ->pluck('total_pending', 'sale_id');
+
+            $effectiveSales = $sales->map(function (Sale $sale) use ($pendingBySale) {
+                $pendingCollected = round((float) ($pendingBySale[$sale->id] ?? 0.0), 2);
+                $postedDue = round((float) $sale->due_amount, 2);
+                $effectiveDue = max(0.0, round($postedDue - $pendingCollected, 2));
+                if ($effectiveDue <= 0.0001) {
+                    return null;
+                }
+
+                $effectivePaid = min(
+                    round((float) $sale->total_amount, 2),
+                    round((float) $sale->paid_amount + $pendingCollected, 2)
+                );
+
+                $row = $sale->toArray();
+                $row['posted_due_amount'] = $postedDue;
+                $row['pending_collected_amount'] = $pendingCollected;
+                $row['effective_due_amount'] = $effectiveDue;
+                $row['paid_amount'] = $effectivePaid;
+                $row['due_amount'] = $effectiveDue;
+
+                return $row;
+            })->filter()->values();
+
+            return $this->successResponse($effectiveSales, 'Shop credit sales retrieved successfully');
         } catch (\Illuminate\Validation\ValidationException | \Illuminate\Database\Eloquent\ModelNotFoundException | \Symfony\Component\HttpKernel\Exception\HttpException $th) {
             throw $th;
         } catch (Throwable $th) {

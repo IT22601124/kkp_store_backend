@@ -2041,4 +2041,117 @@ class WebWorkflowTest extends TestCase
         ])->assertForbidden();
     }
 
+    public function test_mobile_credit_shops_and_invoices_reflect_pending_dsr_credit_and_collections(): void
+    {
+        $data = $this->fixture();
+        $today = now()->format('Y-m-d');
+
+        $repStock = RepStock::create(['rep_id' => $data['rep']->id, 'status' => 'APPROVED', 'total_value' => 1000]);
+        AcceptedRequestItem::create([
+            'rep_stock_id' => $repStock->id,
+            'item_id' => $data['item']->id,
+            'batch_number' => 'CRD-B1',
+            'quantity' => 10,
+        ]);
+
+        // Rep creates a credit sale (300) on a shop with 0 posted credit balance
+        Sanctum::actingAs($data['rep']);
+        $this->postJson('/api/v1/mobile/sales', [
+            'shop_id' => $data['shop']->id,
+            'sale_date' => $today,
+            'payment_type' => 'CREDIT',
+            'payment_due_date' => now()->addDays(7)->format('Y-m-d'),
+            'items' => [['item_id' => $data['item']->id, 'quantity' => 3, 'unit_price' => 100]],
+        ])->assertCreated();
+
+        // DB posted column stays 0 until Central Agent approves settlement
+        $this->assertEquals(0.0, (float) $data['shop']->fresh()->current_credit_balance);
+
+        // Mobile credit shops endpoint MUST immediately show the shop with effective balance 300
+        $this->getJson('/api/v1/mobile/shops/credit')
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $data['shop']->id)
+            ->assertJsonPath('data.0.current_credit_balance', 300)
+            ->assertJsonPath('data.0.effective_credit_balance', 300)
+            ->assertJsonPath('data.0.posted_credit_balance', 0)
+            ->assertJsonPath('data.0.pending_credit_issued', 300)
+            ->assertJsonPath('data.0.pending_credit_collected', 0);
+
+        // Credit sales endpoint must show the active pending credit invoice
+        $this->getJson('/api/v1/mobile/shops/'.$data['shop']->id.'/credit-sales')
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.due_amount', 300)
+            ->assertJsonPath('data.0.paid_amount', 0)
+            ->assertJsonPath('data.0.pending_collected_amount', 0);
+
+        // Cancelled sale on same shop must never leak into credit sales
+        Sale::create([
+            'sale_code' => 'CANCELLED-CRD',
+            'rep_id' => $data['rep']->id,
+            'shop_id' => $data['shop']->id,
+            'branch_id' => $data['branch']->id,
+            'sale_date' => $today,
+            'payment_type' => 'CREDIT',
+            'status' => 'CANCELLED',
+            'total_amount' => 500,
+            'paid_amount' => 0,
+            'due_amount' => 500,
+        ]);
+        $this->getJson('/api/v1/mobile/shops/'.$data['shop']->id.'/credit-sales')
+            ->assertOk()
+            ->assertJsonCount(1, 'data');
+
+        // Rep collects partial credit (120) before settlement approval
+        $this->postJson('/api/v1/mobile/shops/'.$data['shop']->id.'/settle-credit', ['amount' => 120])
+            ->assertOk()
+            ->assertJsonPath('data.current_credit_balance', 180)
+            ->assertJsonPath('data.pending_credit_issued', 300)
+            ->assertJsonPath('data.pending_credit_collected', 120);
+
+        $this->getJson('/api/v1/mobile/shops/credit')
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.current_credit_balance', 180);
+
+        $this->getJson('/api/v1/mobile/shops/'.$data['shop']->id.'/credit-sales')
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.due_amount', 180)
+            ->assertJsonPath('data.0.paid_amount', 120)
+            ->assertJsonPath('data.0.pending_collected_amount', 120);
+
+        // Rep collects remaining 180 -> shop disappears from credit list and credit sales
+        $this->postJson('/api/v1/mobile/shops/'.$data['shop']->id.'/settle-credit', ['amount' => 180])
+            ->assertOk()
+            ->assertJsonPath('data.current_credit_balance', 0);
+
+        $this->getJson('/api/v1/mobile/shops/credit')
+            ->assertOk()
+            ->assertJsonCount(0, 'data');
+
+        $this->getJson('/api/v1/mobile/shops/'.$data['shop']->id.'/credit-sales')
+            ->assertOk()
+            ->assertJsonCount(0, 'data');
+
+        // Over-collecting beyond remaining balance is rejected
+        $this->postJson('/api/v1/mobile/shops/'.$data['shop']->id.'/settle-credit', ['amount' => 1])
+            ->assertUnprocessable();
+
+        // After settlement submission & Central Agent approval, DB balance stays 0 with no double-posting
+        $settlementId = $this->postJson('/api/v1/mobile/daily-settlement', ['date' => $today])
+            ->assertCreated()
+            ->json('data.id');
+
+        Sanctum::actingAs($data['agent']);
+        $this->postJson('/api/v1/daily-settlements/'.$settlementId.'/status', ['status' => 'APPROVED'])
+            ->assertOk()
+            ->assertJsonPath('data.is_financial_posted', true);
+
+        $this->assertEquals(0.0, (float) $data['shop']->fresh()->current_credit_balance);
+        Sanctum::actingAs($data['rep']);
+        $this->getJson('/api/v1/mobile/shops/credit')->assertOk()->assertJsonCount(0, 'data');
+    }
+
 }
